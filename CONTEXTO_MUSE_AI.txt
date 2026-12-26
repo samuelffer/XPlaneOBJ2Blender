@@ -1,0 +1,105 @@
+﻿CONTEXTO PARA O MUSE AI | X-Plane OBJ Importer 0.5.0 | Blender 4.1
+
+1. Objetivo do projeto
+
+Quero continuar o desenvolvimento de um add-on Python para importar arquivos OBJ8 do X-Plane diretamente no Blender. Esses arquivos têm sintaxe própria, diferente do Wavefront OBJ. Quero editar malhas, texturas e animações de aeronaves e poder reexportá-las pelo add-on oficial XPlane2Blender, preservando o máximo possível do comportamento original. A prioridade atual é exclusivamente o Blender 4.1. Não gerar pacote para 4.2 ou superior nesta etapa. Responder em português brasileiro.
+
+Exemplo prático: importar o trem de pouso do Cirrus SF-50, trocar o pneu, manter o vínculo com o controle de giro e reexportar sem reconstruir manualmente todos os datarefs do trem. Outra situação é editar só a fuselagem e preservar as animações das partes móveis. Se eu alterar uma animação, quero conseguir levar a alteração para o simulador. Esses são os objetivos de uso. O fluxo completo com edições ainda precisa ser validado.
+
+2. Ambiente e arquivos
+
+Projeto local no Windows
+C:\Users\Usuario\Documents\OpenCode\xplaneobjtoblender_import
+
+ZIP entregue para instalar no Blender 4.1
+Zips\xplane-obj-importer-0.5.0-blender41-legacy.zip
+
+Blender 4.1.1 da Steam
+C:\Program Files (x86)\Steam\steamapps\common\Blender\blender.exe
+
+Código do exportador XPlane2Blender 4.5.0 usado nos testes
+D:\Documentos\XPlane2Blender-master
+O módulo Python fica em io_xplane2blender. É um projeto separado. O ZIP do importador não inclui o exportador.
+
+Modelos reais de referência
+D:\SteamLibrary\steamapps\common\X-Plane 11\Aircraft\Laminar Research\Cirrus SF-50\objects
+Arquivos principais: gear.obj, fuse.obj e wing.obj.
+
+A versão encontrada no perfil do Blender era a 0.4.0. A instalação da 0.5.0 foi testada em um perfil temporário. A instalação pessoal permaneceu intacta. Na verificação anterior, a pasta do projeto não era um repositório Git. Antes de alterar algo, conferir o estado atual e preservar os originais. Se o Muse não tiver acesso ao disco, solicitar os arquivos necessários. Os caminhos acima são referências locais.
+
+3. Histórico e motivação
+
+Na 0.4.0 a animação já se movia no SF-50. A interface deixava dúvida sobre a combinação de Apply Static Animation Placement, Evaluate Keyframed Animations e Import Animations as Rig. Havia muitos empties com nomes como gear_static_none_062, eixos à frente do nariz e linhas tracejadas cruzando o avião. A captura original mostra esse comportamento antigo. A intenção é poder selecionar e editar o controle certo perto da peça, com uma hierarquia compreensível e menos objetos auxiliares.
+
+O primeiro trabalho de outra IA ficou incompleto. Quando o código foi retomado, já havia uma implementação parcial do rig compacto, das opções de importação e da compatibilidade beta. Os testes existentes verificavam a ausência do exportador, mas faltava verificar a saída com o XPlane2Blender real.
+
+O teste inicial passou no trem de pouso, mas a fuselagem perdeu os nove canais. O vínculo dos controles de primeiro nível com a raiz só era feito quando a raiz era um Empty. Se havia geometria fixa, a raiz era uma malha e os controles ficavam fora da árvore percorrida pelo exportador. Na 0.5.0 todos os controles sem pai são vinculados à raiz, seja malha ou Empty. Foi adicionado um teste de regressão para uma raiz com geometria fixa e uma peça animada.
+
+4. Como usar a versão entregue
+
+Instalar o ZIP pelo menu Edit > Preferences > Add-ons > Install e ativar X-Plane OBJ Importer (OBJ8). Para reexportar, instalar e ativar separadamente o XPlane2Blender antes de importar.
+
+Em File > Import > X-Plane OBJ (.obj), escolher um OBJ8.
+- Para uma malha estática, deixar Import Animations as Rig (Beta) desligado. O padrão aplica a pose de estacionamento. Evaluate Keyframed Animations permite avaliar as transformações em um valor escolhido.
+- Para animação editável, marcar Import Animations as Rig (Beta). As opções estáticas ficam ocultas e seus valores anteriores não devem interferir no rig.
+- Para reexportação animada, marcar também Export Compatibility with XPlane2Blender (Beta). A compatibilidade sozinha configura uma exportação estática. Se o exportador estiver ausente, o rig ainda funciona, mas é necessário ativar o exportador e reimportar para obter a configuração automática.
+- A raiz permanece ativa e os controles animados ficam selecionados para mostrar chaves na Timeline. Selecionar um controle individual no Outliner para editar sua Action. As linhas de parentesco podem ser ocultadas em Viewport Overlays > Relationship Lines. O importador preserva essa preferência global.
+
+5. Arquitetura e decisões técnicas
+
+xplane_obj_importer/__init__.py declara a versão e registra o add-on.
+xplane_obj_importer/parser.py contém o parser independente do Blender. parse_xplane_obj lê geometria, índices, materiais, LOD e transformações. Com collect_animations=True, gera uma árvore de AnimNode em anim_nodes e associa triângulos aos nós por anim_tri_nodes. A pose de solo usa heurísticas para datarefs reconhecidos. O sistema de eixos converte (x, y, z) do X-Plane para (x, -z, y) do Blender, em metros.
+xplane_obj_importer/blender_import.py cria malhas, UVs, normais, materiais, texturas, controles, Actions e a interface. O operador é bpy.ops.import_scene.xplane_obj. A função import_file também permite uso por script. O README.md contém instruções adicionais e resultados históricos de versões anteriores.
+
+O rig compacto em _build_animated_objects incorpora transformações fixas, inclusive deslocamentos de ida e volta em torno de pivôs, nos referenciais dos controles e das malhas. Cada transformação realmente variável conserva seu próprio controle. A geometria é agrupada pelo ancestral animado mais próximo. A malha fixa vira raiz quando existe. Caso contrário, é criado um Empty raiz. Os controles usam eixos pequenos de 0,07 m. A ordem de rotações e translações aninhadas importa. Um mesmo dataref pode comandar peças com eixos, pivôs ou curvas diferentes. Fundir controles só pelo nome do dataref pode alterar o movimento.
+
+Rotações usam AXIS_ANGLE com curva para o ângulo. Translações usam curvas de location. As curvas têm interpolação linear. O frame 0 representa estacionamento e é exclusivo da prévia. Os frames 1 a 100 percorrem a faixa de valores de cada dataref, com extensão se necessário para evitar colisões entre chaves. _preview_frame_table compartilha o mapa de valores para frames inteiros entre controles do mesmo dataref. O tempo da prévia não representa o tempo de atuação no simulador.
+
+Com o exportador habilitado, _configure_export_compatibility prepara a raiz exportável, camada de aeronave, texturas e atributos de materiais. Cada controle animado recebe um dataref do tipo transform e uma curva xplane.datarefs[0].value. O exportador lê o valor dessa curva e amostra a transformação no frame correspondente. Ao editar, conferir se as novas chaves de transformação têm as chaves de dataref necessárias. Uma alteração isolada no frame 0 não define uma nova chave de exportação.
+
+Para diagnóstico, verificar xplane_export_compatibility, xplane_export_datarefs, xplane_animated_nodes e xplane_animation_empties na raiz. Nos controles, verificar xplane_dataref, xplane_keys, xplane_node_kind e xplane_parent_key.
+
+6. Resultados efetivamente verificados
+
+Blender 4.1.1 com o código local do XPlane2Blender 4.5.0. Passaram 60 testes do parser e 18 testes de integração do Blender. O ZIP foi instalado e ativado em perfil isolado e importou fuse.obj com 12.269 triângulos, texturas e nove Actions em modo animado.
+
+O teste tests/test_roundtrip.py registra o exportador em uma sessão limpa, importa com as duas opções, gera o OBJ com createFileFromBlenderRootObject e write, grava temporariamente e relê com o parser. O teste compara o tipo de transformação, o caminho do dataref, os valores de entrada das chaves e a multiplicidade dos canais. Também verifica erros do exportador e a distância bidirecional ao vértice mais próximo em quatro poses: estacionamento, 0, 0,5 e 1.
+
+Resultados do SF-50 após corrigir o vínculo da raiz:
+- gear.obj preservou 32 de 32 canais.
+- fuse.obj preservou 9 de 9 canais.
+- wing.obj preservou 6 de 6 canais.
+- Total de 47 de 47 canais. A maior distância observada ao vértice mais próximo foi aproximadamente 0,043 mm. A tolerância do teste é 1 mm.
+- Em gear.obj, nas poses 0 e 0,5, a leitura do original retornou 7.098 triângulos e a reexportação retornou 7.096. Em estacionamento e 1, ambos retornaram 7.096. A causa dos dois triângulos de diferença ainda não foi demonstrada. Proximidade de vértices não garante topologia nem superfícies idênticas.
+
+Estes testes cobrem reexportação sem edição pelo código do exportador. Não comprovam equivalência de todos os ângulos, deslocamentos, materiais, UVs, normais, visibilidade ou funcionamento dentro do Plane Maker e do X-Plane. Os testes históricos de outras aeronaves no README não devem ser atribuídos automaticamente à versão 0.5.0.
+
+7. Limites conhecidos e próximos passos sugeridos
+
+O escopo atual é o LOD principal e transformações rígidas por dataref. ANIM_hide/show, ANIM_keyframe_loop, manipuladores, luzes, partículas e lógica de cockpit não têm reprodução completa. A prévia não é controlada pelo simulador. O exportador trabalha com um conjunto de texturas por OBJ e prioriza o primeiro material de cada malha. O importador coloca o material dominante nesse slot. Arquivos com vários materiais ou texturas exigem revisão.
+
+Prioridades sugeridas para continuar:
+1. Reproduzir os testes com a versão instalada e investigar os dois triângulos do trem. Identificar as faces exatas e comparar área, índices e degeneração antes de mudar o tratamento da malha.
+2. Testar edições reais em cópias: alterar uma peça fixa sem mexer nas Actions, trocar um pneu preservando o parentesco e modificar uma chave de rotação. Confirmar o resultado exportado e se os demais canais continuam intactos.
+3. Comparar saídas de rotação e translação em todas as chaves e em amostras intermediárias, incluindo rotações de 360 graus, pivôs aninhados e datarefs compartilhados. Comparar também UVs, normais e materiais.
+4. Validar a exportação pela interface e abrir uma cópia da aeronave no Plane Maker e no X-Plane. Preservar os OBJ originais.
+5. Avaliar a organização visual em outros aviões antes de reduzir mais controles. Manter a compatibilidade opcional e a importação estática funcionando sem o exportador.
+
+8. Comandos reproduzíveis em PowerShell
+
+Executar na raiz do projeto. Cada execução de roundtrip usa uma sessão limpa do Blender.
+
+$blender = 'C:\Program Files (x86)\Steam\steamapps\common\Blender\blender.exe'
+$xp = 'D:\Documentos\XPlane2Blender-master'
+$sf = 'D:\SteamLibrary\steamapps\common\X-Plane 11\Aircraft\Laminar Research\Cirrus SF-50\objects'
+python -m unittest discover -s tests -p test_parser.py
+& $blender -b --factory-startup --python-exit-code 1 -P tests/test_blender_import.py
+foreach ($file in 'gear.obj','fuse.obj','wing.obj') {
+    & $blender -b --factory-startup --python-exit-code 1 -P tests/test_roundtrip.py -- $xp (Join-Path $sf $file)
+    if ($LASTEXITCODE -ne 0) { throw "Falha em $file" }
+}
+
+Para empacotar uma nova versão, atualizar bl_info em __init__.py e executar:
+python tools/build_zips.py --legacy-only
+
+O parâmetro --legacy-only limita o pacote ao Blender 4.1. O ZIP 0.5.0 já existe. Manter a versão entregue como referência para regressões.

@@ -1,0 +1,13 @@
+# Artefatos de verificação: revisões, saídas de roundtrip, prints e
+# relatórios. Ficam só na máquina local; ver test/README.md.
+test/
+
+# Python / Blender
+__pycache__/
+*.pyc
+*.blend1
+*.blend2
+
+# Pacotes gerados (manter só os ZIPs de referência que você escolher
+# versionar; por padrão, nenhum ZIP gerado entra no Git)
+Zips/
