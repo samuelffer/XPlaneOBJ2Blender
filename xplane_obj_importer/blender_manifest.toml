@@ -1,0 +1,25 @@
+schema_version = "1.0.0"
+
+id = "xplane_obj_importer"
+version = "0.12.2"
+name = "X-Plane OBJ Importer (OBJ8)"
+tagline = "Import X-Plane OBJ8 models with textures and posed parts"
+maintainer = "X-Plane OBJ Importer contributors"
+type = "add-on"
+
+blender_version_min = "4.2.0"
+license = [
+  "SPDX:GPL-3.0-or-later",
+]
+tags = ["Import-Export"]
+
+[permissions]
+files = "Read X-Plane OBJ files and their relative texture files"
+
+[build]
+paths_exclude_pattern = [
+  "__pycache__/",
+  "*.pyc",
+  "*.zip",
+  ".git/",
+]
