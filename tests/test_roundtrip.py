@@ -40,6 +40,11 @@ except Exception as exc:  # noqa: BLE001 - lights.txt is optional here
     print("LIGHTS_TXT_NOT_LOADED", exc)
 from io_xplane2blender.xplane_types import xplane_file
 from xplane_obj_importer.blender_import import import_file
+# 0.14.0 (C1): frame-invariant channel comparison needs the parser's
+# matrix helpers (see channels()).
+from xplane_obj_importer.parser import (
+    IDENTITY, mat_mul, mat_rotation, mat_to_blender, mat_translation,
+    _keys_value_at)
 
 # 0.12.0 (B2/T5): XP_RT_PATCH_OFF=1 runs the roundtrip with the bundled
 # patch disabled — the degradation case (unpatched 4.5.0 behaviour:
@@ -83,7 +88,21 @@ rig_warnings = json.loads(root.get("xplane_animation_warnings", "[]"))
 # §4.5), and the 0.9.0 light warnings (a LIGHT_NAMED with a
 # LIGHT_PARAM_DEF, a LIGHT_SPILL_CUSTOM alpha != 1) are deliberate
 # import-time warnings — but these must be the ONLY kinds of warning.
-ALLOWED_WARNINGS = ("carried verbatim", "LIGHT_NAMED", "LIGHT_SPILL_CUSTOM")
+# 0.13.0: two more correct-behaviour warning classes from third-party
+# validation (THIRDPARTY-0.13 §3.2) — an unknown cursor falling back to
+# 'hand', and a drag_axis/drag_rotate carried verbatim for lack of a
+# typed equivalent.  0.13.0 fix (REGRESSION-0.13 F1): two further
+# correct-behaviour classes the 0.13.0 allowlist never added — a param
+# light whose name is not in XPlane2Blender's lights.txt (no aim
+# applied, params written verbatim) and a LIGHT_PARAM short of its
+# LIGHT_PARAM_DEF (warned at import time; the light is skipped in
+# 0.14.0 so the export can succeed).  Both are warnings about the
+# import; the geometry/animation/light roundtrip is unaffected.
+ALLOWED_WARNINGS = ("carried verbatim", "LIGHT_NAMED", "LIGHT_SPILL_CUSTOM",
+                    "unknown cursor",
+                    "carried verbatim (no typed equivalent or rig disagreement)",
+                    "is not in XPlane2Blender's lights.txt; no aim applied, params written verbatim",
+                    "parameter(s) but LIGHT_PARAM_DEF requires")
 assert all(any(marker in w for marker in ALLOWED_WARNINGS)
            for w in rig_warnings), rig_warnings
 # Rig imports pose anim-native; a static import (auto mode on a file
@@ -163,14 +182,24 @@ def _check_exported_011(source, output):
         # + wing-tip deflection, all ANIM_rotate_begin/.../end) — the
         # invariant is no STATIC ANIM_rotate from exporter autocorrect.
         assert count("ANIM_rotate ") == 0, lines
-    elif name == "Cockpit_Lights.obj":  # T11: every spill is RGB (0,0,0), alpha 1
-        # LIGHT_SPILL_CUSTOM x y z r g b a size ... — alpha is token 7.
-        for line in lines:
-            if line.startswith("LIGHT_SPILL_CUSTOM"):
-                toks = line.split()
-                assert len(toks) >= 8, line
-                assert [float(toks[i]) for i in (4, 5, 6)] == [0.0, 0.0, 0.0], line
-                assert float(toks[7]) == 1.0, line
+    elif name == "Cockpit_Lights.obj":  # T11: spill RGBA roundtrips exact
+        # 0.14.2 (P14): the original R G B A tokens come back
+        # identically (LIGHT_SPILL_CUSTOM x y z r g b a size ... —
+        # RGBA are tokens 4-7).  The 0.14.1 form (folded RGB (0,0,0),
+        # alpha 1.0) is gone: with alpha 0 the fold made every line
+        # black.  Compare as multisets — the position-matched
+        # lights() comparison elsewhere in this test already guards
+        # order.
+        with open(source) as handle:
+            orig = [" ".join(line.split()) for line in handle
+                    if line.split()
+                    and line.split()[0] == "LIGHT_SPILL_CUSTOM"]
+        orig_rgba = sorted(tuple(float(t) for t in line.split()[4:8])
+                           for line in orig)
+        got_rgba = sorted(tuple(float(line.split()[i]) for i in (4, 5, 6, 7))
+                          for line in lines
+                          if line.startswith("LIGHT_SPILL_CUSTOM"))
+        assert got_rgba == orig_rgba, (got_rgba, orig_rgba)
 
 
 def _check_exported_012(source, output):
@@ -297,6 +326,16 @@ assert result.export_compatibility_applied
 assert not xplane_file.logger.findErrors()
 # Triangles the importer kept (and therefore the exporter could write).
 rig_corners = int(result.parsed.emitted_triangles) * 3
+# 0.14.0 (C6): the import may have retried with hidden geometry (the
+# A12 few-visible/many-hidden retry, or the C5 zero-visible retry) —
+# its parsed model then counts draw-disabled triangles a default
+# re-parse skips.  Re-parse BOTH files below with the same setting,
+# or the triangle-count gate compares different populations:
+# CirrusSF50_cockpit.obj keeps 5206 triangles but re-parses to 5142
+# on both sides — the same 64 draw-disabled triangles, not a loss.
+# (The re-exported file carries them too: re-parsed with
+# include_hidden=True it also counts 5206.)
+rt_include_hidden = bool(result.hidden_retried)
 print("RIG_EMITTED_TRIANGLES", result.parsed.emitted_triangles, "SKIPPED_DEGENERATE", result.parsed.skipped_degenerate_triangles)
 with TemporaryDirectory() as tmp:
     path = Path(tmp) / "result.obj"
@@ -305,7 +344,8 @@ with TemporaryDirectory() as tmp:
     from mathutils.kdtree import KDTree
     for pose in (None, 0.0, 0.5, 1.0):
         def coordinates(filename):
-            parsed = parse_xplane_obj(str(filename), animation_value=pose)
+            parsed = parse_xplane_obj(str(filename), animation_value=pose,
+                                      include_hidden=rt_include_hidden)
             return np.asarray(parsed.positions).reshape(-1, 3), parsed
         (a, parsed_a), (b, parsed_b) = coordinates(source), coordinates(path)
         def distance(points, reference):
@@ -356,13 +396,16 @@ with TemporaryDirectory() as tmp:
     # dataref 1 (angle 0, gear down) but its native pose is dataref 0
     # (angle -102); the taxi lights' rest positions differ by ~0.5 m
     # between the two, so the rest-key lookup found no candidate.
-    reexp_rest = parse_xplane_obj(str(path), native_rest=True)
+    reexp_rest = parse_xplane_obj(str(path), native_rest=True,
+                                  include_hidden=rt_include_hidden)
     assert len(orig_rest.lights) == len(reexp_rest.lights), (
         len(orig_rest.lights), len(reexp_rest.lights))
     pose_values = sorted(set([0.0] + _keyed_ancestor_values(orig_rest)))
     for value in pose_values:
-        orig = parse_xplane_obj(source, animation_value=value)
-        reexp = parse_xplane_obj(str(path), animation_value=value)
+        orig = parse_xplane_obj(source, animation_value=value,
+                                include_hidden=rt_include_hidden)
+        reexp = parse_xplane_obj(str(path), animation_value=value,
+                                 include_hidden=rt_include_hidden)
         reexp_posed_by_key = {}
         for rest_light, posed_light in zip(reexp_rest.lights, reexp.lights):
             reexp_posed_by_key.setdefault(_light_key(rest_light), []).append(posed_light)
@@ -381,7 +424,8 @@ with TemporaryDirectory() as tmp:
     # on the carrier rest pose, and the ground-rest parse poses the
     # gear deploy carrier differently from the native pose.
     restored = parse_xplane_obj(str(path), collect_animations=True,
-                                native_rest=True)
+                                native_rest=True,
+                                include_hidden=rt_include_hidden)
     if os.path.basename(source) == "attr_shade.obj":
         _check_shade_normals_011(restored)
     # 0.12.0 (B4/T7, C7/T15): the packaging operators copy the .dcl /
@@ -444,8 +488,22 @@ def lights(model, *, fold_alpha=False):
             # for the BEFORE model: its RGB is still unfolded, so fold
             # it by its own alpha; the AFTER model's RGB is already
             # folded (alpha 1 / default energy must NOT be folded in).
+            # 0.14.2 (P14): with the spill-alpha hook live the
+            # re-export restores the ORIGINAL alpha and RGB, so the
+            # AFTER model's RGB is unfolded too — fold it by its own
+            # alpha as well, so the comparison still checks the
+            # effective (folded) colour.  The one value that is NOT an
+            # alpha is Blender's default energy 10.0, which the
+            # fallback writes in the custom slot: folding by it would
+            # be wrong, so a 10.0 there keeps the as-is comparison
+            # (the RGB is already folded in that case).
             if fold_alpha:
                 alpha = params[3] if isinstance(params[3], float) else 1.0
+                params = (round(params[0] * alpha, 4) + 0.0,
+                          round(params[1] * alpha, 4) + 0.0,
+                          round(params[2] * alpha, 4) + 0.0) + params[4:]
+            elif (isinstance(params[3], float) and params[3] != 10.0):
+                alpha = params[3]
                 params = (round(params[0] * alpha, 4) + 0.0,
                           round(params[1] * alpha, 4) + 0.0,
                           round(params[2] * alpha, 4) + 0.0) + params[4:]
@@ -526,12 +584,21 @@ def line_segments(model):
 
 def landing_gears(model):
     """0.12.0 (B3): wheel records — rest world position (3 decimals),
-    angles (2 decimals), gear/wheel indices."""
-    return Counter(
-        (tuple(round(c, 3) for c in g.world_position_blender),
-         tuple(round(a, 2) for a in g.direction),
-         g.gear_index, g.wheel_index)
-        for g in model.landing_gears)
+    WORLD orientation (the node-tree stack rotation composed with the
+    line's (phi, theta, psi) angles, matrix elements to 3 decimals),
+    gear/wheel indices.  0.14.0 (GEAR): the raw angles are NOT compared
+    — they are frame-dependent (see _world_rotation), and the re-export
+    legitimately writes different ones for the same world orientation."""
+    out = Counter()
+    for g in model.landing_gears:
+        phi, theta, psi = g.direction
+        world_rot = _world_rotation(
+            model, g.node,
+            (math.radians(theta), math.radians(psi), math.radians(-phi)))
+        out[(tuple(round(c, 3) for c in g.world_position_blender),
+             tuple(tuple(round(c, 3) for c in row) for row in world_rot),
+             g.gear_index, g.wheel_index)] += 1
+    return out
 
 
 def weather(model):
@@ -584,36 +651,154 @@ def light_levels(model):
             per_level[key(model.light_levels[tri_level])] += 1
     return distinct, per_level
 
+def _channel_local_matrix(node, value):
+    # Local matrix of one animation-tree node at a dataref value, using
+    # the parser's own conventions (see parser.py: the ANIM_*_end
+    # handlers insert the keyed matrix between the enclosing transform
+    # and the inner transforms, i.e. plain parent x local composition).
+    if node.kind in ("root", "visibility"):
+        return IDENTITY
+    if node.kind == "static":
+        return node.static_matrix if node.static_matrix is not None else IDENTITY
+    if node.kind == "keyed_trans":
+        vals = _keys_value_at(node.keys, value)
+        return mat_translation(vals[0], vals[1], vals[2])
+    if node.kind == "keyed_rot":
+        vals = _keys_value_at(node.keys, value)
+        return mat_rotation(node.axis, vals[0])
+    return IDENTITY
+
+
+def _channel_world_matrix(model, idx, target_dataref, value):
+    # World matrix of node ``idx`` with only ``target_dataref`` at
+    # ``value``: same-dataref ancestors vary together (they are the same
+    # channel in X-Plane), every other keyed node stays at its rest
+    # value.  Root-to-leaf product of the local matrices.  0.14.0
+    # (GEAR): the chain walk is bounds-checked — a parse made without
+    # animation collection (auto mode on a file with no animation) has
+    # an empty anim tree, and a record at the file root then has the
+    # identity stack, not an IndexError.
+    chain = []
+    n = idx
+    while n is not None and 0 <= n < len(model.anim_nodes):
+        chain.append(n)
+        n = model.anim_nodes[n].parent
+    m = IDENTITY
+    for n in reversed(chain):
+        node = model.anim_nodes[n]
+        if node.kind.startswith("keyed_"):
+            v = value if node.dataref == target_dataref else node.rest_dataref_value
+        else:
+            v = None
+        m = mat_mul(m, _channel_local_matrix(node, v))
+    return m
+
+
+def _world_rotation(model, node_index, euler_xyz):
+    # 0.14.0 (GEAR/EMITTER/MAGNET): the world-frame orientation of an
+    # attached record — the node-tree stack rotation at rest (Blender
+    # space) composed with the record's own rotation (``euler_xyz``,
+    # the inverse of XP2B's phi=-eulerZ, theta=eulerX, psi=eulerY).
+    # The raw (phi, theta, psi) angles are frame-dependent: XP2B
+    # re-splits the static/keyed boundary on export (statics folded
+    # into a keyed_rot bone's axis), so the same world orientation is
+    # written with different raw angles.  The world orientation is
+    # what X-Plane applies (OBJ8 spec: the animation commands
+    # enclosing a line affect it), and it is what the importer now
+    # writes (attached-orientation correction in blender_import).
+    from mathutils import Euler, Matrix
+    w = _channel_world_matrix(model, node_index, None, 0.0)
+    # mat_to_blender returns a flat row-major 4x4; the rotation is
+    # elements [0,1,2,4,5,6,8,9,10].
+    bl = mat_to_blender(w)
+    r_stack = Matrix(((bl[0], bl[1], bl[2]),
+                      (bl[4], bl[5], bl[6]),
+                      (bl[8], bl[9], bl[10])))
+    return r_stack @ Euler(euler_xyz, "XYZ").to_matrix()
+
+
+# 0.14.0 (C1): a keyed block whose outputs vary by at most this much
+# (degrees for keyed_rot, metres for keyed_trans) is treated as
+# constant and left out of the channel multiset.  Laminar's XP12 files
+# carry such blocks: ANIM_rotate tables whose keys differ only by
+# float32 noise (A330 doors: 89.999996 / 90.000009, spread <= 1.8e-05
+# deg).  XPlane2Blender writes keys with floatToStr, which rounds those
+# to one identical value, so the re-export folds the block into a static
+# transform and the keyed record disappears -- while the geometry it
+# moves is unchanged (the posed-geometry assert above verifies the
+# static effect at rest and at 0/0.5/1.0).  The threshold sits between
+# that noise (<= 2e-05) and the smallest real motion in the corpus
+# (cockpit buttons moving exactly 0.001 m), and anything excluded moves
+# geometry by at most ~1e-4 units -- far below the 1 mm pose tolerance.
+_CHANNEL_CONSTANT_TOL = 1e-4
+
+
 def channels(model):
     # Compare kind + dataref + input values AND the animated output of
-    # every key.  Comparing only the dataref values (k[0]) used to let a
-    # changed angle or translation pass unnoticed.
+    # every key, in a frame-invariant way.
     #
-    # Outputs are compared with a 0.001 tolerance (1 mm / 0.001 deg),
-    # not by rounding: a value exactly on a rounding boundary flips with
-    # float noise alone (the KingAir CTL32 buttons move exactly 0.0015 m,
-    # which rounds to -0.001 or -0.002 depending on the last bit).  The
+    # The old comparison read the key outputs in the node's LOCAL frame
+    # (trans keys minus the rest translation, rot keys as raw angles).
+    # That fails on XP12 files because XPlane2Blender re-splits the
+    # static/keyed boundary when it exports: the animated Empty's
+    # location carries the node's static pivot inside the key values,
+    # static pivots move between ancestors, and whole key tables get
+    # expressed in a rotated ancestor frame (A330 nose gear: the
+    # 13-key deploy_ratio[0] table re-exports rotated ~90 deg; A330
+    # cockpit doors: 145 deg rotations re-export with their 90 deg
+    # constant pivots folded into statics).  The re-exported file is
+    # valid OBJ8 and behaves the same in X-Plane -- the posed geometry
+    # is identical at every sampled pose -- only the representation
+    # differs, so a local-frame comparison is a false failure.
+    #
+    # What IS comparable across the roundtrip is the motion the channel
+    # actually performs in the world: for each key input, the
+    # world-frame relative transform M(v) @ M(rest)^-1 of the node's
+    # frame -- its rotation part R(v) @ R(rest)^T and its translation
+    # part t(v) - R_rel @ t(rest).  That transform maps any rest-pose
+    # world position rigidly attached to the node to its posed position,
+    # so it does not depend on where the node's pivot/origin sits or on
+    # which ancestor frame the keys were written in.  (Comparing the
+    # node's origin displacement t(v) - t(rest) instead is NOT
+    # invariant: the pivot moves across the roundtrip -- A330 nose gear
+    # differs by 4.3 cm that way while the geometry is identical.)
+    #
+    # Outputs are compared with a 0.001 tolerance (1 mm / 0.001 in
+    # rotation-matrix elements), not by rounding: a value exactly on a
+    # rounding boundary flips with float noise alone.  The
     # posed-geometry assert above (nearest vertex < 1 mm) is the tight
-    # check on absolute position.
-    # - keyed_trans outputs are compared as the displacement of each key
-    #   relative to the node's rest translation, not as absolute values.
-    #   XPlane2Blender writes an animated empty's location as the key
-    #   value, so a re-exported key carries the node's static pivot
-    #   inside it (gear tire deflection: (0,0,0) becomes the pivot
-    #   position), while the original keeps that pivot in an ancestor's
-    #   static transform.  The total posed position is identical -- that
-    #   is what the nearest-vertex assert proves -- only the split
-    #   between static and keyed transforms changes.  This is the
-    #   exporter's native behaviour (0.5.0 did exactly the same); the
-    #   re-exported file is valid OBJ8 and behaves the same in X-Plane.
-    def key_out(node, k):
-        if node.kind == "keyed_trans":
-            return tuple(v - r for v, r in zip(k[1], node.rest_translation))
-        return tuple(k[1])
-    return sorted(
-        (n.kind, n.dataref, n.loop,
-         tuple((k[0], key_out(n, k)) for k in n.keys))
-        for n in model.anim_nodes if n.kind.startswith("keyed_"))
+    # check on absolute position.  Near-constant blocks (see
+    # _CHANNEL_CONSTANT_TOL) are excluded: their constant effect is
+    # verified by the pose assert, and their keyed record cannot
+    # survive XP2B's floatToStr rounding.
+    records = []
+    for idx, node in enumerate(model.anim_nodes):
+        if not node.kind.startswith("keyed_"):
+            continue
+        flat = [c for _, out in node.keys for c in out]
+        if flat and max(flat) - min(flat) <= _CHANNEL_CONSTANT_TOL:
+            continue
+        rest = _channel_world_matrix(model, idx, node.dataref,
+                                     node.rest_dataref_value)
+        r_rest = tuple(tuple(rest[r * 4 + c] for c in range(3))
+                       for r in range(3))
+        t_rest = (rest[3], rest[7], rest[11])
+        keys = []
+        for inp, _ in node.keys:
+            w = _channel_world_matrix(model, idx, node.dataref, inp)
+            r_w = tuple(tuple(w[r * 4 + c] for c in range(3))
+                        for r in range(3))
+            # R_rel = R(v) @ R(rest)^T
+            r_rel = tuple(tuple(
+                sum(r_w[r][k] * r_rest[c][k] for k in range(3))
+                for c in range(3)) for r in range(3))
+            # t_rel = t(v) - R_rel @ t(rest)
+            t_rel = tuple(
+                w[3 + i * 4] - sum(r_rel[i][k] * t_rest[k] for k in range(3))
+                for i in range(3))
+            keys.append((inp, tuple(c for row in r_rel for c in row) + t_rel))
+        records.append((node.kind, node.dataref, node.loop, tuple(keys)))
+    return sorted(records)
 
 def channels_match(a, b, *, tol=0.001):
     # Tolerant multiset match for channel records.  Returns the records
@@ -690,44 +875,134 @@ print("VISIBILITY_DIFF", before_vis-after_vis, after_vis-before_vis)
 assert before_vis == after_vis
 print("VISIBILITY", sum(before_vis.values()))
 
+def _manip_float_close(a, b):
+    # 0.14.0 (MANIP): two float components match when they round to the
+    # same 4 decimals, OR when they differ by at most 1e-6 — the
+    # rounding-boundary straddle.  The exporter writes derived
+    # axis/pivot components at full floatToStr precision, and Blender
+    # float32 actions + floatToStr move a value by ~1e-7; a value
+    # sitting on a 4-decimal boundary (e.g. drag_axis dz 0.074450016
+    # vs 0.074449778 in F-14D_cockpit) then rounds different ways
+    # although the records are the same to 2.4e-7.  This is NOT a
+    # widened tolerance: a real difference above 1e-6 that also rounds
+    # differently still fails, and the DESIGN §4.3/§4.4 tolerances
+    # (axis 1e-4, values 1e-3) are unchanged.
+    return round(a, 4) == round(b, 4) or abs(a - b) <= 1e-6
+
+
+def _manip_params_close(a, b):
+    if len(a) != len(b):
+        return False
+    for x, y in zip(a, b):
+        if isinstance(x, str) or isinstance(y, str):
+            if x != y:
+                return False
+        elif isinstance(x, float) or isinstance(y, float):
+            if not _manip_float_close(float(x), float(y)):
+                return False
+        elif x != y:
+            return False
+    return True
+
+
+def _manip_close(a, b):
+    # a, b: raw manipulator records (type, params, detented,
+    # detent_axis, detent_ranges, wheel_delta, verbatim).  Keyframes
+    # are NOT compared: the exporter re-derives ATTR_manip_keyframe
+    # rows from the rotation bone's middle keyframes (adding them when
+    # the source did not write any), and the bone itself is verified
+    # by channels().
+    if a[0] != b[0] or a[5] != b[5]:
+        return False
+    if not _manip_params_close(a[1], b[1]):
+        return False
+    da, db = a[2], b[2]
+    if da is None or db is None:
+        if da != db:
+            return False
+    else:
+        if da[0] != db[0]:
+            return False
+        xa, xb = da[1], db[1]
+        if xa is None or xb is None:
+            if xa != xb:
+                return False
+        elif not _manip_params_close(xa, xb):
+            return False
+    ra, rb = a[3], b[3]
+    if len(ra) != len(rb):
+        return False
+    for t1, t2 in zip(ra, rb):
+        if not _manip_params_close(t1, t2):
+            return False
+    wa, wb = a[4], b[4]
+    if wa is None or wb is None:
+        if wa != wb:
+            return False
+    elif not _manip_float_close(wa, wb):
+        return False
+    return True
+
+
 def manipulators(model):
-    # 0.7.0: manipulator records as a multiset.  Floats are rounded to 4
-    # decimals (the exporter writes simple-type floats at %.3f and derived
-    # axis/pivot components at full floatToStr precision, so 4 decimals
-    # keeps the DESIGN §4.3/§4.4 tolerances: axis 1e-4, values 1e-3).
-    # detent_axis/detented are compared only for drag_axis: the exporter
-    # does not write ATTR_axis_detented for drag_rotate_detent, so a
-    # re-parsed drag_rotate record never carries them.  Keyframes are NOT
-    # compared: the exporter re-derives ATTR_manip_keyframe rows from the
-    # rotation bone's middle keyframes (adding them when the source did
-    # not write any), and the bone itself is verified by channels().
-    def norm(m):
-        params = tuple(round(p, 4) if isinstance(p, float) else p for p in m.params)
+    # 0.7.0: manipulator records as a list of raw records (type,
+    # params, detent, detent_ranges, wheel_delta, verbatim).  detent
+    # is compared only for drag_axis: the exporter does not write
+    # ATTR_axis_detented for drag_rotate_detent, so a re-parsed
+    # drag_rotate record never carries them.  Floats are compared by
+    # _manip_close (4-decimal rounding with a 1e-6 boundary-straddle
+    # allowance), NOT by exact equality — see _manip_float_close.
+    out = []
+    for m in model.manipulators:
         detent = None
         if m.type == "drag_axis":
-            detent = (
-                m.detented,
-                tuple(round(c, 4) if isinstance(c, float) else c
-                      for c in m.detent_axis) if m.detent_axis else None,
-            )
-        return (
-            m.type, params, detent,
-            tuple((round(s, 4), round(e, 4), round(h, 4))
-                  for s, e, h in m.detent_ranges),
-            round(m.wheel_delta, 4) if m.wheel_delta is not None else None,
-            m.verbatim,
-        )
-    return Counter(norm(m) for m in model.manipulators)
+            detent = (m.detented, tuple(m.detent_axis)
+                      if m.detent_axis else None)
+        out.append((m.type, tuple(m.params), detent,
+                    tuple(tuple(r) for r in m.detent_ranges),
+                    m.wheel_delta, m.verbatim))
+    return out
+
+
+def manipulators_match(before, after):
+    # Greedy tolerant multiset match, mirroring the old Counter logic:
+    # every before-record must have a match in after (no loss), and
+    # every after-record must match some before-record (no novel
+    # record).  Extra copies of a record already in before are
+    # harmless (one source record is written once per mesh bucket;
+    # see the surplus note below) and are allowed.
+    remaining = list(after)
+    lost = []
+    for rec in before:
+        found = None
+        for i, cand in enumerate(remaining):
+            if _manip_close(rec, cand):
+                found = i
+                break
+        if found is None:
+            lost.append(rec)
+        else:
+            remaining.pop(found)
+    novel = [rec for rec in after
+             if not any(_manip_close(rec, b) for b in before)]
+    return lost, novel
 
 def magnets(model):
     # 0.10.0: MAGNET records as a multiset.  Positions are the rest-pose
     # world positions rounded to 3 decimals (1 mm — the exporter writes
-    # them with floatToStr, 6 significant digits); angles to 2 decimals.
+    # them with floatToStr, 6 significant digits).  0.14.0 (MAGNET): the
+    # orientation is the WORLD rotation matrix (see _world_rotation),
+    # not the raw angles — the raw angles are frame-dependent, and the
+    # importer now corrects them the same way as wheels/emitters.
     def norm(m):
+        phi, theta, psi = m.direction
+        world_rot = _world_rotation(
+            model, m.node,
+            (math.radians(theta), math.radians(psi), math.radians(-phi)))
         return (
             m.debug_name, m.magnet_type,
             tuple(round(c, 3) for c in m.world_position_blender),
-            tuple(round(a, 2) for a in m.direction),
+            tuple(tuple(round(c, 3) for c in row) for row in world_rot),
         )
     return Counter(norm(m) for m in model.magnets)
 
@@ -743,19 +1018,23 @@ def solid_camera(model):
     return counts
 
 def emitters(model):
-    # 0.10.0: EMITTER records.  Position is the raw block-local line
-    # position (the bake-math proof — the re-exported line is written
-    # relative to its bone, like the source); orientation is a rotation
-    # matrix built from the (psi, the, phi) angles the same way the
-    # importer sets rotation_euler, never raw angles (yaw 179/181
-    # respells through XP2B's Euler decomposition).
-    from mathutils import Euler
+    # 0.10.0: EMITTER records.  0.14.0 (EMITTER): position AND orientation
+    # in the WORLD frame — the rest-pose world position from the parser
+    # and the world rotation (node-tree stack composed with the rotation
+    # matrix from the (psi, the, phi) angles the same way the importer
+    # sets rotation_euler, never raw angles — yaw 179/181 respells
+    # through XP2B's Euler decomposition).  The raw block-local position
+    # and raw angles are frame-dependent: XP2B re-splits the
+    # static/keyed boundary on export, so the re-exported line is
+    # written relative to a different bone (see _world_rotation).
     out = []
     for e in model.emitters:
         psi, the, phi = e.direction
-        rot = Euler((math.radians(the), math.radians(phi),
-                     math.radians(-psi)), "XYZ").to_matrix()
-        out.append((e.name, e.index, tuple(e.position),
+        rot = _world_rotation(
+            model, e.node,
+            (math.radians(the), math.radians(phi), math.radians(-psi)))
+        out.append((e.name, e.index,
+                    tuple(round(c, 3) for c in e.world_position_blender),
                     tuple(tuple(c for c in row) for row in rot)))
     return out
 
@@ -799,7 +1078,8 @@ print("SOLID_CAMERA_DIFF", before_sc-after_sc, after_sc-before_sc)
 assert before_sc == after_sc
 print("SOLID_CAMERA", dict(before_sc))
 before_manip, after_manip = manipulators(result.parsed), manipulators(restored)
-print("MANIP_DIFF", before_manip-after_manip, after_manip-before_manip)
+lost_manip, novel_manip = manipulators_match(before_manip, after_manip)
+print("MANIP_DIFF", lost_manip, novel_manip)
 # 0.10.0: the re-export may carry EXTRA copies of a manipulator record
 # already in `before` — one source record is written once per mesh
 # bucket when its triangles split across buckets (drawn vs no-draw,
@@ -807,12 +1087,10 @@ print("MANIP_DIFF", before_manip-after_manip, after_manip-before_manip)
 # records for 276 parsed).  X-Plane treats identical manip lines on
 # different triangles as the same manipulator, so the surplus is
 # harmless.  What must never happen is a loss or a novel record.
-assert not (before_manip - after_manip), before_manip - after_manip
-novel_manip = {rec for rec in (after_manip - before_manip)
-               if rec not in before_manip}
+assert not lost_manip, lost_manip
 assert not novel_manip, novel_manip
-print("MANIPULATORS", sum(before_manip.values()), "re-exported",
-      sum(after_manip.values()))
+print("MANIPULATORS", len(before_manip), "re-exported",
+      len(after_manip))
 before_lights, after_lights = (lights(result.parsed, fold_alpha=True),
                                lights(restored))
 print("LIGHT_DIFF", before_lights-after_lights, after_lights-before_lights)

@@ -47,7 +47,7 @@ source = os.path.join(aircraft_dir, "objects", "cockpit_1.obj")
 
 result = bpy.ops.import_scene.xplane_acf(
     filepath=acf_path, automatic_identification=True,
-    export_compatibility=True, place_by_acf_offsets=False)
+    place_by_acf_offsets=False)
 assert result == {"FINISHED"}, result
 print("ACF_IMPORTED")
 coll = bpy.data.collections["cockpit_1.obj"]

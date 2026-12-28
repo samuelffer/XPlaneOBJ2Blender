@@ -8,6 +8,8 @@ imports them through the real operator (bpy.ops.import_scene.xplane_obj) and
 checks mesh data, materials, texture resolution and options.
 """
 
+import contextlib
+import io
 import json
 import math
 import os
@@ -29,7 +31,15 @@ from xplane_obj_importer.parser import XPlaneObjError
 addon.register()
 
 TMP = tempfile.mkdtemp(prefix="xp_obj_test_")
+from unittest import SkipTest
+
 RESULTS = []
+SKIPPED = []
+
+
+def bsdf_input(node, key):
+    legacy = {"Emission Color": "Emission", "Specular IOR Level": "Specular"}
+    return node.inputs[key] if key in node.inputs else node.inputs[legacy[key]]
 
 
 def check(name, fn):
@@ -37,6 +47,9 @@ def check(name, fn):
         fn()
         RESULTS.append((name, True, ""))
         print("PASS", name)
+    except SkipTest as exc:
+        SKIPPED.append(name)
+        print("SKIP", name, exc)
     except Exception as exc:  # noqa: BLE001
         RESULTS.append((name, False, f"{exc}"))
         print("FAIL", name, "->", exc)
@@ -187,10 +200,24 @@ def test_textures_material_graph_and_resolution():
     links = m0.node_tree.links
     bsdf = nodes.get("Principled BSDF")
     assert any(l.from_node == imgs["casetest_base.png"] and l.to_socket == bsdf.inputs["Base Color"] for l in links)
-    assert any(l.from_node == imgs["casetest_lit.png"] and l.to_socket == bsdf.inputs["Emission Color"] for l in links)
+    assert any(l.from_node == imgs["casetest_lit.png"] and l.to_socket == bsdf_input(bsdf, "Emission Color") for l in links)
     nmap = [n for n in nodes if n.bl_idname == "ShaderNodeNormalMap"][0]
     assert any(l.from_node == imgs["casetest_nrm.png"] and l.to_node == nmap for l in links)
     assert any(l.from_node == nmap and l.to_socket == bsdf.inputs["Normal"] for l in links)
+    # 0.13.0: the _NML alpha channel is the specular map (OBJ8 spec) —
+    # it is wired, times the GLOBAL_specular master level, into
+    # Specular IOR Level.  This NRM has alpha 1.0, so the effective
+    # level stays 0.6; the wiring is what matters.
+    spec_links = [l for l in links
+                  if l.to_socket == bsdf_input(bsdf, "Specular IOR Level")]
+    assert len(spec_links) == 1, spec_links
+    mult = spec_links[0].from_node
+    assert mult.bl_idname == "ShaderNodeMath", mult.bl_idname
+    assert mult.operation == "MULTIPLY", mult.operation
+    assert abs(mult.inputs[1].default_value - 0.6) < 1e-5
+    assert any(l.from_node == imgs["casetest_nrm.png"]
+               and l.to_socket == mult.inputs[0] for l in links), links
+    assert abs(bsdf.inputs["Metallic"].default_value - 0.0) < 1e-9
     assert imgs["casetest_nrm.png"].image.colorspace_settings.name == "Non-Color"
     assert imgs["casetest_base.png"].image.colorspace_settings.name == "sRGB"
     assert abs(bsdf.inputs["Roughness"].default_value - 0.75) < 1e-4
@@ -201,10 +228,47 @@ def test_textures_material_graph_and_resolution():
     assert [n.lower() for n in imgs1] == ["alt_albedo.tga"], imgs1
     assert m1["xplane_lit_texture"] == ""
     # GLOBAL_specular applies to the whole object, so the second material has it too.
-    assert abs(m1.node_tree.nodes["Principled BSDF"].inputs["Specular IOR Level"].default_value - 0.6) < 1e-5
+    assert abs(bsdf_input(m1.node_tree.nodes["Principled BSDF"], "Specular IOR Level").default_value - 0.6) < 1e-5
     # Mesh dimensions in metres.
     dims = tuple(round(v, 5) for v in obj.dimensions)
     assert dims == (0.0, 1.0, 1.0), dims
+
+
+def test_normal_map_alpha_drives_specular():
+    # 0.13.0: the _NML alpha channel is the specular map (OBJ8 spec) —
+    # effective specular = GLOBAL_specular master level x per-texel
+    # alpha.  A half-alpha NRM with GLOBAL_specular 0.8 wires the
+    # multiply factor 0.8 (the effective level is 0.4 per texel).
+    make_image("tex2/Half_NRM.png", rgba=(0.5, 0.5, 1.0, 0.5))
+    text = HEADER
+    text += "TEXTURE half.png\nTEXTURE_NORMAL half_nrm.png\n"
+    text += "GLOBAL_specular 0.8\n"
+    text += "VT 0 0 0 1 0 0 0 0\nVT 0 0 1 1 0 0 1 0\nVT 0 1 0 1 0 0 0 1\nIDX10 0 1 2\nTRIS 0 3\n"
+    path = write("tex2/model.obj", text)
+    obj = run_operator(path)
+    me = obj.data
+    assert len(me.materials) == 1, [m.name for m in me.materials]
+    m0 = me.materials[0]
+    bsdf = m0.node_tree.nodes.get("Principled BSDF")
+    links = m0.node_tree.links
+    spec_links = [l for l in links
+                  if l.to_socket == bsdf_input(bsdf, "Specular IOR Level")]
+    assert len(spec_links) == 1, spec_links
+    mult = spec_links[0].from_node
+    assert mult.bl_idname == "ShaderNodeMath", mult.bl_idname
+    assert mult.operation == "MULTIPLY", mult.operation
+    assert abs(mult.inputs[1].default_value - 0.8) < 1e-5
+    nrm = [n for n in m0.node_tree.nodes
+           if n.bl_idname == "ShaderNodeTexImage" and n.image
+           and "nrm" in n.image.name.lower()]
+    assert len(nrm) == 1, [n.image.name for n in m0.node_tree.nodes
+                           if n.bl_idname == "ShaderNodeTexImage"]
+    assert any(l.from_node == nrm[0] and l.to_socket == mult.inputs[0]
+               for l in links)
+    # Metallic stays 0.0: X-Plane has no metallicity channel in a plain
+    # TEXTURE_NORMAL (NORMAL_METALNESS, blue channel -> base reflectance,
+    # is a separate flag that roundtrips on the layer, not the preview).
+    assert abs(bsdf.inputs["Metallic"].default_value - 0.0) < 1e-9
 
 
 def test_missing_texture_and_untextured_materials():
@@ -738,19 +802,23 @@ def test_animation_rig_folds_static_placement_pivots_and_nested_keys():
 
 
 def test_export_compatibility_reports_unavailable_without_xplane2blender():
+    # 0.14.0: export compatibility is automatic — there is no operator
+    # option anymore.  Without XPlane2Blender the import still
+    # finishes, the root is tagged "unavailable", and the report warns
+    # with the real reason (no XP2B) instead of erroring.
     path = write("anim/rig_compat.obj", animated_source())
     if hasattr(bpy.types.Object, "xplane"):
         return  # XPlane2Blender registered: covered by the real export probe.
-    obj = run_operator(path, import_animations=True, export_compatibility=True)
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        obj = run_operator(path, import_animations=True)
     assert obj["xplane_export_compatibility"] == "unavailable"
     assert obj["xplane_animation_import"] == "beta"
-    static_obj = run_operator(path, export_compatibility=True)
+    report = buf.getvalue()
+    assert "XPlane2Blender is not installed/enabled" in report, report
+    assert "import proceeded without export compatibility" in report, report
+    static_obj = run_operator(path)
     assert static_obj["xplane_export_compatibility"] == "unavailable"
-    # Without the compatibility option nothing is tagged.
-    # 0.12.1 (Fix A): export_compatibility now defaults to True, so
-    # the opt-out must be explicit here.
-    plain = run_operator(path, export_compatibility=False)
-    assert "xplane_export_compatibility" not in plain
 
 
 def test_mixed_mesh_root_owns_selected_animation_controls():
@@ -993,7 +1061,7 @@ def test_animation_rig_lights_only_file_imports():
     except AssertionError:
         raise
     except Exception as exc:
-        assert "Import Animations as Rig" in str(exc), str(exc)
+        assert "Automatic Configuration" in str(exc), str(exc)
     else:
         raise AssertionError("static import of a lights-only file should fail")
 
@@ -1098,6 +1166,15 @@ def _real_model_path(*parts):
     path = os.path.join(ROOT, "test", "models", *parts)
     if os.path.isfile(path):
         return path
+    # Optional native X-Plane 11 installation instead of flattened VM fixtures.
+    aircraft = os.environ.get("XP11_AIRCRAFT")
+    if aircraft and len(parts) == 2:
+        from pathlib import Path
+        folders = {"KingAir-C90B": "KingAir C90B", "Cessna-172SP": "Cessna 172SP",
+                   "Baron-B58": "Baron B58", "SF-50": "Cirrus SF-50"}
+        folder, filename = parts
+        base = Path(aircraft) / folders.get(folder, folder) / "objects"
+        return next((str(p) for p in base.rglob(filename) if p.is_file()), None)
     return None
 
 
@@ -1179,8 +1256,7 @@ def test_auto_detection_real_files():
     for rel, rig, cockpit, pose, animated, lights, levels in cases:
         path = _real_model_path(*rel.split("/"))
         if path is None:
-            print("  (skip missing model:", rel, ")")
-            continue
+            raise SkipTest("missing model: " + rel)
         obj = run_operator(path, automatic_identification=True)
         props = _auto_props(obj)
         assert props["on"], rel
@@ -1196,8 +1272,7 @@ def test_auto_off_manual_options():
     # Auto OFF: 0.7.0 manual behaviour, only xplane_auto_identification = False.
     path = _real_model_path("Cessna-172SP", "cockpit_panel.obj")
     if path is None:
-        print("  (skip: Cessna cockpit_panel.obj missing)")
-        return
+        raise SkipTest("Cessna cockpit_panel.obj missing")
     obj = run_operator(path, automatic_identification=False)
     assert obj["xplane_auto_identification"] is False
     assert "xplane_auto_rig" not in obj
@@ -1229,8 +1304,7 @@ def test_auto_dataref_only_still_errors():
 def test_auto_lights_only_imports():
     path = _real_model_path("Cessna-172SP", "lights.obj")
     if path is None:
-        print("  (skip: Cessna lights.obj missing)")
-        return
+        raise SkipTest("Cessna lights.obj missing")
     obj = run_operator(path, automatic_identification=True)
     props = _auto_props(obj)
     assert props["rig"] and not props["cockpit"] and props["pose"] == "native"
@@ -1243,8 +1317,7 @@ def test_auto_report_lines():
     from xplane_obj_importer.parser import _detect_import_settings, parse_xplane_obj
     path = _real_model_path("Cessna-172SP", "cockpit_panel.obj")
     if path is None:
-        print("  (skip: Cessna cockpit_panel.obj missing)")
-        return
+        raise SkipTest("Cessna cockpit_panel.obj missing")
     parsed = parse_xplane_obj(path, collect_animations=True, native_rest=True)
     detection = _detect_import_settings(parsed, path)
     lines = _auto_report_lines(detection)
@@ -1388,11 +1461,10 @@ def test_particles_fallback_markers_without_xp2b():
     # is verified by the particles.obj roundtrips.
     import contextlib
     import io
-    path = os.path.join(ROOT, "aircraft", "Boeing B737-800", "objects",
+    path = os.path.join(os.environ.get("XP11_AIRCRAFT") or os.path.join(ROOT, "aircraft"), "Boeing B737-800", "objects",
                         "particles", "particles.obj")
     if not os.path.exists(path):
-        print("  (skip: B738 particles.obj not found)")
-        return
+        raise SkipTest("B738 particles.obj not found")
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
         obj = run_operator(path, import_animations=True)
@@ -1436,17 +1508,10 @@ def test_acf_synthetic_import():
     assert a_coll["xplane_acf_hide_dataref"] == "sim/test/hide"
     # Cockpit slot 0: green tag on the OBJ collection.
     assert bpy.data.collections["c.obj"].color_tag == "COLOR_04"
-    # Wreckage: inside the excluded 'Wreckage' collection.
-    wreckage = bpy.data.collections.get("Wreckage")
-    assert wreckage is not None and wreckage.name in aircraft.children
-    w_coll = bpy.data.collections.get("w.obj")
-    assert w_coll is not None and w_coll.name in wreckage.children
-    assert w_coll.color_tag == "COLOR_02"
-    layer = _find_layer_collection(bpy.context.view_layer.layer_collection, "Wreckage")
-    assert layer is not None and layer.exclude, "Wreckage not excluded from view layer"
-    # Missing file: warned and skipped, the rest still imported.
+    assert bpy.data.collections.get("Wreckage") is None
+    assert bpy.data.collections.get("w.obj") is None
     assert bpy.data.collections.get("missing.obj") is None
-    assert len([o for o in bpy.data.objects if o.type == "MESH"]) == 4
+    assert len([o for o in bpy.data.objects if o.type == "MESH"]) == 3
     # Placement OFF: b.obj header stays at the OBJ origin.
     b_obj = next(o for o in bpy.data.objects if o.name == "b")
     assert tuple(b_obj.location) == (0.0, 0.0, 0.0), b_obj.location
@@ -1471,9 +1536,9 @@ def test_acf_placement_and_clear():
     assert _clear_acf_placement(b_obj) is False
 
 
-def test_acf_wreckage_off_skips():
-    path = _write_synth_aircraft()
-    _run_acf(path, include_wreckage=False)
+def test_acf_wreckage_always_skipped():
+    assert "include_wreckage" not in bpy.ops.import_scene.xplane_acf.get_rna_type().properties
+    _run_acf(_write_synth_aircraft(), include_unreferenced=False)
     assert bpy.data.collections.get("Wreckage") is None
     assert bpy.data.collections.get("w.obj") is None
     assert bpy.data.collections.get("a.obj") is not None
@@ -1482,36 +1547,26 @@ def test_acf_wreckage_off_skips():
 def test_acf_real_c172():
     acf_path = _real_aircraft_acf()
     if acf_path is None:
-        print("  (skip: real Cessna_172SP.acf not found)")
-        return
+        raise SkipTest("real Cessna_172SP.acf not found")
     _run_acf(acf_path, place_by_acf_offsets=False)
     scene = bpy.context.scene
     aircraft = bpy.data.collections.get("Cessna_172SP")
     assert aircraft is not None
-    # 40 slots -> 39 unique files, all imported (no failure in the C172).
-    obj_collections = [c for c in aircraft.children if c.name.endswith(".obj")]
-    wreckage = bpy.data.collections.get("Wreckage")
-    assert wreckage is not None and wreckage.name in aircraft.children
-    wreckage_children = [c for c in wreckage.children if c.name.endswith(".obj")]
-    assert len(wreckage_children) == 4, [c.name for c in wreckage_children]
-    assert len(obj_collections) == 35, [c.name for c in obj_collections]
-    assert len(obj_collections) + len(wreckage_children) == 39
-    layer = _find_layer_collection(bpy.context.view_layer.layer_collection, "Wreckage")
-    assert layer is not None and layer.exclude
+    assert bpy.data.collections.get("Wreckage") is None
+    referenced = [c for c in aircraft.children if c.get("xplane_acf_slot", -1) >= 0]
+    assert len(referenced) == 35, [c.name for c in referenced]
     # Dedupe: slots 0 and 39 attach the same cockpit file, both flags kept.
     cockpit = bpy.data.collections.get("Cessna_172SP_cockpit.obj")
     assert cockpit is not None, "cockpit collection missing"
     assert json.loads(cockpit["xplane_acf_slots"]) == [0, 39]
     assert cockpit["xplane_acf_flags"] == 6157
     assert cockpit.color_tag == "COLOR_04"
-    # Verbatim path: slot 6 is literally 'cocke.obj'.
-    assert bpy.data.collections.get("cocke.obj") is not None
-    # Hide datarefs recorded on the OBJ collections (19 slots in the C172).
-    hidden = [c for c in aircraft.children
-              if "xplane_acf_hide_dataref" in c]
-    hidden += [c for c in wreckage.children
-               if "xplane_acf_hide_dataref" in c]
-    assert len(hidden) == 19, [c.name for c in hidden]
+    from xplane_obj_importer.parser import parse_acf
+    acf = parse_acf(acf_path)
+    assert bpy.data.collections.get(acf.slots[6].raw_path) is not None
+    hidden = {c.name for c in referenced if "xplane_acf_hide_dataref" in c}
+    assert hidden == {os.path.basename(s.resolved_path) for s in acf.slots
+                      if s.hide_dataref and not s.is_wreckage}
     # Channel counts per OBJ match the single-file roundtrip counts.  The
     # rig root is the first mesh bucket (e.g. 'cockpit_1_ll0'), so find it
     # via its OBJ collection, not by name.
@@ -1591,8 +1646,7 @@ def test_acf_g1000_hidden_cockpit_retry():
     # ATTR_draw_disable.  The .acf operator retries with hidden geometry.
     acf_path = _real_acf_path("Cessna_172SP_G1000.acf", "Cessna 172SP")
     if acf_path is None:
-        print("  (skip: real Cessna_172SP_G1000.acf not found)")
-        return
+        raise SkipTest("real Cessna_172SP_G1000.acf not found")
     _run_acf(acf_path)
     aircraft = bpy.data.collections.get("Cessna_172SP_G1000")
     assert aircraft is not None
@@ -1608,13 +1662,12 @@ def test_acf_g1000_hidden_cockpit_retry():
     assert total == 6518, total
     assert root["xplane_manipulators"] == 162, root["xplane_manipulators"]
     assert root["xplane_hidden_included"] is True
-    # 27 slots -> 26 unique files, all imported (no failure in the G1000).
-    obj_collections = [c for c in aircraft.children if c.name.endswith(".obj")]
-    wreckage = bpy.data.collections.get("Wreckage")
-    wreckage_children = ([c for c in wreckage.children if c.name.endswith(".obj")]
-                         if wreckage is not None else [])
-    assert len(obj_collections) + len(wreckage_children) == 26, (
-        [c.name for c in obj_collections], [c.name for c in wreckage_children])
+    from xplane_obj_importer.parser import parse_acf, ACF_FLAG_WRECKAGE
+    acf = parse_acf(acf_path)
+    assert bpy.data.collections.get("Wreckage") is None
+    assert {c.name for c in aircraft.children if c.get("xplane_acf_slot", -1) >= 0} == {
+        os.path.basename(s.resolved_path) for s in acf.unique_slots
+        if not acf.combined_flags(s.resolved_path) & ACF_FLAG_WRECKAGE}
     # 8 _lite lights as reference-only Blender lights.
     acf_lights = bpy.data.collections.get("ACF Lights")
     assert acf_lights is not None and acf_lights.name in aircraft.children
@@ -1634,8 +1687,7 @@ def test_acf_b738_particles_and_lite():
     # (not "failed"), and the single _lite light is imported.
     acf_path = _real_acf_path("b738.acf", "Boeing B737-800")
     if acf_path is None:
-        print("  (skip: real b738.acf not found)")
-        return
+        raise SkipTest("real b738.acf not found")
     _run_acf(acf_path)
     aircraft = bpy.data.collections.get("b738")
     assert aircraft is not None
@@ -1724,7 +1776,7 @@ def test_acf_placement_on_by_default_and_no_clear_operator():
     prop = bpy.ops.import_scene.xplane_acf.get_rna_type().properties[
         "place_by_acf_offsets"]
     assert prop.default is True, prop.default
-    assert "Place objects by .acf offsets" in prop.name
+    assert prop.name == "Apply ACF Placement"
     # The operator class is not registered anywhere (bpy.ops resolves
     # names lazily, so hasattr on bpy.ops is always true — check the
     # registered type instead).
@@ -1965,13 +2017,27 @@ def test_rig_light_named_param_def_warns():
 def test_rig_light_spill_custom_alpha_warns():
     # 0.9.0 (DESIGN-0.9 §2.5.4): a spill alpha != 1 never roundtrips
     # (Blender colour is RGB-only) — warn at import.
+    # 0.14.2 (P14): superseded — with the spill-alpha hook live the
+    # original R G B A tokens are kept for the re-export, so the alpha
+    # roundtrips exactly and there is nothing to warn about; the
+    # warning fires ONLY without the hook (0.14.1 fallback: folded
+    # RGB, alpha 1).  Same two-branch shape as
+    # test_011_spill_custom_alpha_folded.
     text = HEADER
     text += "VT 0 0 0 1 0 0 0 0\nVT 0 0 1 1 0 0 1 0\nVT 0 1 0 1 0 0 0 1\nIDX10 0 1 2\nTRIS 0 3\n"
     text += "LIGHT_SPILL_CUSTOM -1 0.5 2 0 1 0 0.8 0.5 0 0 -1 0.9 sim/test/spill_dref\n"
     path = write("anim/spill_alpha.obj", text)
     obj = run_operator(path, import_animations=True)
     warnings = json.loads(obj["xplane_animation_warnings"])
-    assert any("LIGHT_SPILL_CUSTOM" in w and "alpha 0.8" in w for w in warnings), warnings
+    lights = [o for o in bpy.context.scene.objects if o.type == "LIGHT"]
+    assert len(lights) == 1
+    light = lights[0]
+    if light.get("xplane_light_spill_alpha_exact"):
+        assert light["xplane_light_spill_rgba"] == "0 1 0 0.8"
+        assert not any("writes alpha 1" in w for w in warnings), warnings
+    else:
+        assert any("LIGHT_SPILL_CUSTOM" in w and "alpha 0.8" in w
+                   for w in warnings), warnings
 
 
 def test_rig_collapse_preserves_meshless_keyed_trans():
@@ -2096,7 +2162,7 @@ def _ensure_xp2b():
     global _XP2B_REGISTERED
     if _XP2B_REGISTERED:
         return True
-    xp2b_dir = "/home/hatch/workspace/xplane-0.7/xp2b"
+    xp2b_dir = os.environ.get("XP2B_DIR", "/home/hatch/workspace/xplane-0.7/xp2b")
     if not os.path.isdir(xp2b_dir):
         return False
     if xp2b_dir not in sys.path:
@@ -2124,14 +2190,13 @@ def test_011_light_level_reset_verified():
     # carry NO light level (index -1, XP2B lightLevel off), while the
     # level batches keep theirs.
     if not _ensure_xp2b():
-        print("  (skip: XPlane2Blender source not found)")
-        return
+        raise SkipTest("XPlane2Blender source not found")
     text = HEADER + _tri_text()
     text += ("ATTR_light_level 0 1 sim/test/level_a\nTRIS 0 3\n"
              "ATTR_light_level 0 0.5 sim/test/level_b 800\nTRIS 0 3\n"
              "ATTR_light_level_reset\nTRIS 0 3\n")
     path = write("011/levels.obj", text)
-    obj = run_operator(path, import_animations=True, export_compatibility=True)
+    obj = run_operator(path, import_animations=True)
     meshes = [o for o in bpy.context.scene.objects if o.type == "MESH"]
     assert len(meshes) == 3, [o.name for o in meshes]
     by_index = {int(o["xplane_light_level_index"]): o for o in meshes}
@@ -2168,12 +2233,11 @@ def test_011_poly_os_reset_attribute():
     # slot-0 material must carry a custom ATTR_poly_os "0" (weight
     # 1000), so the re-export resets the offset for later batches.
     if not _ensure_xp2b():
-        print("  (skip: XPlane2Blender source not found)")
-        return
+        raise SkipTest("XPlane2Blender source not found")
     text = HEADER + _tri_text()
     text += "ATTR_poly_os 2\nTRIS 0 3\nATTR_poly_os 0\nTRIS 0 3\n"
     path = write("011/poly_os.obj", text)
-    obj = run_operator(path, import_animations=True, export_compatibility=True)
+    obj = run_operator(path, import_animations=True)
     meshes = [o for o in bpy.context.scene.objects if o.type == "MESH"]
     assert len(meshes) == 2, [o.name for o in meshes]
     found_reset = False
@@ -2191,11 +2255,10 @@ def test_011_draped_scenery_layer():
     # A5: a draped file exports as scenery, not aircraft (XP2B fails
     # draped under aircraft/cockpit validation).
     if not _ensure_xp2b():
-        print("  (skip: XPlane2Blender source not found)")
-        return
+        raise SkipTest("XPlane2Blender source not found")
     text = HEADER + _tri_text() + "ATTR_draped\nTRIS 0 3\n"
     path = write("011/draped.obj", text)
-    obj = run_operator(path, import_animations=True, export_compatibility=True)
+    obj = run_operator(path, import_animations=True)
     assert obj.xplane.layer.export_type == "scenery"
     assert obj["xplane_export_type"] == "scenery"
 
@@ -2203,12 +2266,11 @@ def test_011_draped_scenery_layer():
 def test_011_layer_group_and_tilted():
     # A6/A7: header state lands on the XP2B layer.
     if not _ensure_xp2b():
-        print("  (skip: XPlane2Blender source not found)")
-        return
+        raise SkipTest("XPlane2Blender source not found")
     text = (HEADER + _tri_text()
             + "ATTR_layer_group terrain -2\nTILTED\nTRIS 0 3\n")
     path = write("011/layer_group.obj", text)
-    obj = run_operator(path, import_animations=True, export_compatibility=True)
+    obj = run_operator(path, import_animations=True)
     layer = obj.xplane.layer
     assert layer.layer_group == "terrain"
     assert layer.layer_group_offset == -2
@@ -2219,12 +2281,11 @@ def test_011_cockpit_region():
     # A8: COCKPIT_REGION 100 200 300 400 — XP2B's `top` is really the
     # bottom, width/height are floor(log2(pixel size)).
     if not _ensure_xp2b():
-        print("  (skip: XPlane2Blender source not found)")
-        return
+        raise SkipTest("XPlane2Blender source not found")
     text = (HEADER + _tri_text()
             + "ATTR_cockpit\nCOCKPIT_REGION 100 200 300 400\nTRIS 0 3\n")
     path = write("011/region.obj", text)
-    obj = run_operator(path, import_animations=True, export_compatibility=True)
+    obj = run_operator(path, import_animations=True)
     layer = obj.xplane.layer
     assert layer.cockpit_regions == "1", layer.cockpit_regions
     region = layer.cockpit_region[0]
@@ -2264,6 +2325,12 @@ def test_011_solid_camera_buckets_split():
 def test_011_spill_custom_alpha_folded():
     # A10: LIGHT_SPILL_CUSTOM alpha 0.5 folds into the RGB (additive
     # lights), the original alpha stays as an inspection property.
+    # 0.14.2 (P14): when the spill-alpha hook is live (XPlane2Blender
+    # registered — the suite registers 4.5.0 before this test) the
+    # original R G B A tokens are kept for the re-export and the
+    # "re-export writes alpha 1" warning must NOT fire, because it is
+    # no longer true; without the hook (no XP2B) the 0.14.1 fallback
+    # applies and the warning fires instead.
     text = HEADER + _tri_text() + "TRIS 0 3\n"
     text += ("LIGHT_SPILL_CUSTOM 0 0 0 1 0.5 0 0.5 2 0 0 -1 0.9 "
              "sim/test/spill_dref\n")
@@ -2275,7 +2342,11 @@ def test_011_spill_custom_alpha_folded():
     assert tuple(round(c, 5) for c in light.data.color) == (0.5, 0.25, 0.0)
     assert light["xplane_light_spill_alpha"] == 0.5
     warnings = json.loads(obj["xplane_animation_warnings"])
-    assert any("alpha 0.5 folded" in w for w in warnings), warnings
+    if light.get("xplane_light_spill_alpha_exact"):
+        assert light["xplane_light_spill_rgba"] == "1 0.5 0 0.5"
+        assert not any("writes alpha 1" in w for w in warnings), warnings
+    else:
+        assert any("alpha 0.5 folded" in w for w in warnings), warnings
 
 
 def test_011_custom_light_alpha_folded():
@@ -2300,8 +2371,7 @@ def test_011_named_light_aim():
     # XP2B's lights.txt (taillight: DX 0.5, DY 0.86, DZ -0.4), so the
     # re-export does not gain an autocorrect ANIM_rotate.
     if not _ensure_xp2b():
-        print("  (skip: XPlane2Blender source not found)")
-        return
+        raise SkipTest("XPlane2Blender source not found")
     from xplane_obj_importer.blender_import import _named_light_direction
     aim = _named_light_direction("taillight")
     assert aim is not None, "taillight has no fixed direction in lights.txt"
@@ -2405,6 +2475,10 @@ def test_011_static_rotate_light_folds_orientation():
 
 
 def _real_model_011(rel):
+    if os.environ.get("XP11_AIRCRAFT"):
+        path = os.path.join(os.environ["XP11_AIRCRAFT"], rel.replace("Boeing-B747-400/", "Boeing B747-400/"))
+        if os.path.isfile(path):
+            return path
     for base in ("/home/hatch/workspace/xplane-0.8.1/aircraft",
                  "/home/hatch/workspace/xplane-0.10/aircraft"):
         path = os.path.join(base, rel)
@@ -2420,8 +2494,7 @@ def test_011_hidden_retry_plain_cockpit():
     from xplane_obj_importer.blender_import import import_file
     path = _real_model_011("Cessna 172SP/Cessna_172SP_cockpit.obj")
     if path is None:
-        print("  (skip: Cessna_172SP_cockpit.obj not found)")
-        return
+        raise SkipTest("Cessna_172SP_cockpit.obj not found")
     clear_scene()
     result = import_file(bpy.context, path)
     assert result.hidden_retried is True
@@ -2439,8 +2512,7 @@ def test_011_hidden_no_retry_legit_cockpits():
                 "McDonnell Douglas MD-80/MD80_cockpit.obj"):
         path = _real_model_011(rel)
         if path is None:
-            print(f"  (skip: {rel} not found)")
-            continue
+            raise SkipTest(f"{rel} not found")
         clear_scene()
         result = import_file(bpy.context, path)
         visible = (result.parsed.emitted_triangles
@@ -2509,10 +2581,9 @@ def test_012_lod_layer_props_and_vectors():
     # NO object with override_lods True may have an all-False vector
     # (XP2B writes such an object in NO bucket).
     if not _ensure_xp2b():
-        print("  (skip: XPlane2Blender source not found)")
-        return
+        raise SkipTest("XPlane2Blender source not found")
     root = run_operator(_synthetic("lod_selective.obj"),
-                        import_animations=True, export_compatibility=True)
+                        import_animations=True)
     layer = root.xplane.layer
     assert layer.lods == "3", layer.lods
     assert (layer.lod[0].near, layer.lod[0].far) == (0, 100)
@@ -2543,10 +2614,9 @@ def test_012_lod_dedupe_lights():
     # B1: the identical LIGHT_PARAM in LOD 0 and LOD 1 collapses to ONE
     # light object whose vector is the union {0, 1}.
     if not _ensure_xp2b():
-        print("  (skip: XPlane2Blender source not found)")
-        return
+        raise SkipTest("XPlane2Blender source not found")
     run_operator(_synthetic("lod_selective.obj"),
-                 import_animations=True, export_compatibility=True)
+                 import_animations=True)
     lights = [o for o in bpy.data.objects if o.type == "LIGHT"]
     assert len(lights) == 2, [o.name for o in lights]
     landing = [o for o in lights if "landing" in o.name]
@@ -2560,10 +2630,9 @@ def test_012_line_mesh_markers():
     # B2: one edge-only line mesh per LINES command, with the marker,
     # the 9000+ weight band and the colour attribute.
     if not _ensure_xp2b():
-        print("  (skip: XPlane2Blender source not found)")
-        return
+        raise SkipTest("XPlane2Blender source not found")
     run_operator(_synthetic("lines.obj"),
-                 import_animations=True, export_compatibility=True)
+                 import_animations=True)
     line_meshes = [o for o in bpy.data.objects
                    if o.type == "MESH" and o.get("xplane_line_mesh")]
     assert len(line_meshes) == 1, [o.name for o in bpy.data.objects]
@@ -2584,10 +2653,9 @@ def test_012_wheel_empties():
     # B3: two wheel Empties (CIRCLE, special_type wheel, gear/wheel
     # indices, euler = (theta, psi, -phi) from the line's angles).
     if not _ensure_xp2b():
-        print("  (skip: XPlane2Blender source not found)")
-        return
+        raise SkipTest("XPlane2Blender source not found")
     run_operator(_synthetic("landing_gear.obj"),
-                 import_animations=True, export_compatibility=True)
+                 import_animations=True)
     wheels = [o for o in bpy.data.objects
               if o.get("xplane_landing_gear")]
     assert len(wheels) == 2, [o.name for o in bpy.data.objects]
@@ -2614,9 +2682,8 @@ def test_012_decal_layer_props():
     # B4: the two DECAL_LIB lines land on the layer props; the source
     # paths are kept on the root for the packaging operator.
     if not _ensure_xp2b():
-        print("  (skip: XPlane2Blender source not found)")
-        return
-    root = run_operator(_synthetic("decal.obj"), export_compatibility=True)
+        raise SkipTest("XPlane2Blender source not found")
+    root = run_operator(_synthetic("decal.obj"))
     layer = root.xplane.layer
     assert layer.file_decal1 == "test1.dcl", layer.file_decal1
     assert layer.file_decal2 == "test2.dcl", layer.file_decal2
@@ -2628,9 +2695,8 @@ def test_012_rain_layer_props():
     # C2: RAIN_scale (< 1.0), the two THERMAL_source2 slots and the two
     # wipers land on the layer rain props.
     if not _ensure_xp2b():
-        print("  (skip: XPlane2Blender source not found)")
-        return
-    root = run_operator(_synthetic("rain.obj"), export_compatibility=True)
+        raise SkipTest("XPlane2Blender source not found")
+    root = run_operator(_synthetic("rain.obj"))
     rain = root.xplane.layer.rain
     assert abs(rain.rain_scale - 0.5) < 1e-6, rain.rain_scale
     assert rain.thermal_texture == "thermal.png", rain.thermal_texture
@@ -2654,14 +2720,13 @@ def test_012_luminance_props():
     # trailing cockpit luminance on the material; the scene version is
     # raised to 1200 for the feature.
     if not _ensure_xp2b():
-        print("  (skip: XPlane2Blender source not found)")
-        return
+        raise SkipTest("XPlane2Blender source not found")
     # Set the scene version low first: the import must RAISE it to
     # 1200 for the luminance feature (never lower it).
     saved_version = bpy.context.scene.xplane.version
     try:
         bpy.context.scene.xplane.version = "1000"
-        root = run_operator(_synthetic("luminance.obj"), export_compatibility=True)
+        root = run_operator(_synthetic("luminance.obj"))
     finally:
         pass
     layer = root.xplane.layer
@@ -2682,9 +2747,8 @@ def test_012_device_material_feature():
     # bus bits, channel, auto-adjust and luminance — 0.11.0 only
     # counted the params and exported a plain panel.
     if not _ensure_xp2b():
-        print("  (skip: XPlane2Blender source not found)")
-        return
-    root = run_operator(_synthetic("manip_device.obj"), export_compatibility=True)
+        raise SkipTest("XPlane2Blender source not found")
+    root = run_operator(_synthetic("manip_device.obj"))
     mats = list(root.data.materials) if root.type == "MESH" else []
     assert mats, "no materials"
     xp = mats[0].xplane
@@ -2713,8 +2777,7 @@ def test_012_patch_version_guard():
     # its module flag — resetting the flag and calling it again would
     # wrap the hooks a second time.
     if not _ensure_xp2b():
-        print("  (skip: XPlane2Blender source not found)")
-        return
+        raise SkipTest("XPlane2Blender source not found")
     from xplane_obj_importer import xplane_patch_xp2b as patch_mod
     import io_xplane2blender as xp  # noqa: F401  (version reported, not gated)
     from io_xplane2blender.xplane_types import xplane_bone
@@ -2746,9 +2809,8 @@ def test_012_patch_status_reported():
     # B2: after an import the root reports the patch status (applied
     # for XP2B 4.5.0) — the export-time hook depends on it.
     if not _ensure_xp2b():
-        print("  (skip: XPlane2Blender source not found)")
-        return
-    root = run_operator(_synthetic("lines.obj"), export_compatibility=True)
+        raise SkipTest("XPlane2Blender source not found")
+    root = run_operator(_synthetic("lines.obj"))
     assert root.get("xplane_patch_xp2b", "").startswith("applied"), (
         root.get("xplane_patch_xp2b"))
 
@@ -2758,9 +2820,8 @@ def test_012_texture_map_conflict_warning():
     # the importer drops TEXTURE_NORMAL (warned) and prefers the
     # TEXTURE_MAP form.
     if not _ensure_xp2b():
-        print("  (skip: XPlane2Blender source not found)")
-        return
-    root = run_operator(_synthetic("texture_map_conflict.obj"), export_compatibility=True)
+        raise SkipTest("XPlane2Blender source not found")
+    root = run_operator(_synthetic("texture_map_conflict.obj"))
     layer = root.xplane.layer
     assert layer.texture_map_normal == "map_normal.png", layer.texture_map_normal
     assert layer.texture_map_material_gloss == "map_gloss.png"
@@ -2773,9 +2834,8 @@ def test_012_load_center_root_prop():
     # C6: LOAD_CENTER is kept verbatim on the root for the patch's
     # header writer (the 4-token .pol form formats back to the line).
     if not _ensure_xp2b():
-        print("  (skip: XPlane2Blender source not found)")
-        return
-    root = run_operator(_synthetic("load_center.obj"), export_compatibility=True)
+        raise SkipTest("XPlane2Blender source not found")
+    root = run_operator(_synthetic("load_center.obj"))
     assert root.get("xplane_load_center") == "37.7749 -122.4194 100 256", (
         root.get("xplane_load_center"))
 
@@ -2785,9 +2845,8 @@ def test_012_slope_require_layer_props():
     # are set (the line itself never re-exports — XP2B writes it only
     # for instanced scenery — and the import warns about that).
     if not _ensure_xp2b():
-        print("  (skip: XPlane2Blender source not found)")
-        return
-    root = run_operator(_synthetic("slope_tint.obj"), export_compatibility=True)
+        raise SkipTest("XPlane2Blender source not found")
+    root = run_operator(_synthetic("slope_tint.obj"))
     layer = root.xplane.layer
     assert layer.slope_limit is True
     assert abs(layer.slope_limit_min_pitch - -10.0) < 1e-6
@@ -2841,6 +2900,138 @@ def test_012_package_decals():
     assert not os.path.isfile(os.path.join(exp_dir, "no_such.dcl"))
 
 
+def test_export_compat_notice_xp2b_present():
+    # 0.14.0: XP2B present and the patch applies -> the report carries
+    # an INFO notice with the detected XP2B version, and the root is
+    # tagged "applied".  (Runs last in definition order, after the
+    # first _ensure_xp2b() call, so XP2B is registered here.)
+    if not _ensure_xp2b():
+        raise SkipTest("XPlane2Blender source not found")
+    import io_xplane2blender as xp
+    version = ".".join(str(v) for v in xp.bl_info.get("version", (0, 0, 0)))
+    path = write("anim/rig_compat_notice.obj", animated_source())
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        obj = run_operator(path, import_animations=True)
+    assert obj["xplane_export_compatibility"] == "applied", \
+        obj.get("xplane_export_compatibility")
+    report = buf.getvalue()
+    assert f"XPlane2Blender {version} detected" in report, report
+    assert "export compatibility active" in report, report
+
+
+def test_export_compat_notice_patch_refused():
+    # 0.14.0: XP2B present but the patch refuses -> a WARNING notice
+    # with the real reason, and the import still finishes with export
+    # compatibility configured (only the patch hooks are missing, so
+    # LINES / LOAD_CENTER / RAIN_friction / THERMAL_source will not
+    # export).  Neutered the way the roundtrip suite does
+    # (XP_RT_PATCH_OFF): ensure_patched replaced by a stub, plus the
+    # cached state reset so the notice sees the refusal, not a stale
+    # "applied" from an earlier test in this process.
+    if not _ensure_xp2b():
+        raise SkipTest("XPlane2Blender source not found")
+    import xplane_obj_importer.xplane_patch_xp2b as patch
+    real_ensure = patch.ensure_patched
+    real_patched = patch._patched
+    real_state = patch._patch_state
+
+    def _refuse():
+        patch._patch_state = ("skipped: test neuter "
+                              "(hook shape mismatch)")
+        return False
+
+    patch.ensure_patched = _refuse
+    patch._patched = False
+    patch._patch_state = "skipped: test neuter (hook shape mismatch)"
+    try:
+        path = write("anim/rig_compat_refused.obj", animated_source())
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            obj = run_operator(path, import_animations=True)
+        assert obj["xplane_export_compatibility"] == "applied", \
+            obj.get("xplane_export_compatibility")
+        report = buf.getvalue()
+        assert "could not apply" in report, report
+        assert "hook shape mismatch" in report, report
+        assert "will not export" in report, report
+    finally:
+        patch.ensure_patched = real_ensure
+        patch._patched = real_patched
+        patch._patch_state = real_state
+
+
+def test_short_light_param_skipped_loud_warning_and_export():
+    # 0.14.0 (item 5a): a LIGHT_PARAM short of its LIGHT_PARAM_DEF is
+    # SKIPPED — not imported — with a loud warning naming the line and
+    # the missing parameter count.  The Level Up 737_lights.obj case:
+    # the old verbatim import made XPlane2Blender cancel the WHOLE
+    # export (0 bytes) over the one short line.  No parameter value is
+    # invented: the light is dropped, the valid lights still export.
+    if not _ensure_xp2b():
+        raise SkipTest("XPlane2Blender source not found")
+    text = HEADER + _tri_text()
+    # airplane_generic_sp needs 6 params (R G B INDEX SIZE WIDTH).
+    # The first line has 5 (its INDEX token is missing); the second
+    # is complete.
+    text += ("LIGHT_PARAM airplane_generic_sp 0 0 0 2.40 1.40 0.70 0.6 0.0005\n"
+             "LIGHT_PARAM airplane_generic_sp 1 0 0 2.40 1.40 0.70 6 0.6 0.0005\n")
+    path = write("014/short_param.obj", text)
+    obj = run_operator(path, import_animations=True)
+    lights = [o for o in bpy.context.scene.objects if o.type == "LIGHT"]
+    assert len(lights) == 1, [o.name for o in lights]
+    warnings = json.loads(obj.get("xplane_animation_warnings", "[]"))
+    short = [w for w in warnings
+             if "parameter(s) but LIGHT_PARAM_DEF requires" in w]
+    assert len(short) == 1, warnings
+    assert "Line 8" in short[0], short[0]
+    assert "skipped" in short[0].lower(), short[0]
+    # The export succeeds (non-empty, no errors) with the valid light.
+    from io_xplane2blender.xplane_types import xplane_file
+    output = xplane_file.createFileFromBlenderRootObject(
+        obj, bpy.context.view_layer).write()
+    assert not xplane_file.logger.findErrors(), output
+    lines = [" ".join(l.split()) for l in output.splitlines()]
+    assert sum(1 for l in lines if l.startswith("LIGHT_PARAM ")) == 1, lines
+    assert any("airplane_generic_sp" in l for l in lines)
+
+
+def test_real_737_lights_obj_reexports():
+    # 0.14.0 (item 5a, real file): the Level Up 737_lights.obj — its
+    # line 385 is a short airplane_generic_sp (5 of 6 params, missing
+    # its INDEX token) — re-exports successfully once the short light
+    # is skipped: 25 param lights + 236 spill-custom, non-empty
+    # output, no export errors.
+    if not _ensure_xp2b():
+        raise SkipTest("XPlane2Blender source not found")
+    path = ("/home/hatch/workspace/xplane-0.13/aircraft/lu737/objects/"
+            "737_lights.obj")
+    if os.environ.get("XP_LU737_DIR"):
+        path = os.path.join(os.environ["XP_LU737_DIR"], "objects", "737_lights.obj")
+    if not os.path.isfile(path):
+        raise SkipTest("Level Up 737 staging absent")
+    obj = run_operator(path, import_animations=True)
+    lights = [o for o in bpy.context.scene.objects if o.type == "LIGHT"]
+    assert len(lights) == 261, len(lights)
+    warnings = json.loads(obj.get("xplane_animation_warnings", "[]"))
+    short = [w for w in warnings
+             if "parameter(s) but LIGHT_PARAM_DEF requires" in w]
+    assert len(short) == 1, warnings
+    assert "Line 385" in short[0], short[0]
+    from io_xplane2blender.xplane_types import xplane_file
+    output = xplane_file.createFileFromBlenderRootObject(
+        obj, bpy.context.view_layer).write()
+    assert not xplane_file.logger.findErrors(), output
+    assert len(output) > 0
+    lines = [" ".join(l.split()) for l in output.splitlines()]
+    assert sum(1 for l in lines
+               if l.startswith("LIGHT_PARAM airplane_generic_sp")) == 25, (
+        [l for l in lines if l.startswith("LIGHT_PARAM")][:3])
+    assert sum(1 for l in lines
+               if l.startswith("LIGHT_SPILL_CUSTOM")) == 236, (
+        sum(1 for l in lines if l.startswith("LIGHT_SPILL_CUSTOM")))
+
+
 # ---------------------------------------------------------------------------
 # Runner
 # ---------------------------------------------------------------------------
@@ -2853,6 +3044,7 @@ finally:
     addon.unregister()
     shutil.rmtree(TMP, ignore_errors=True)
 
+print("SKIPPED CASES", len(SKIPPED), SKIPPED)
 failed = [r for r in RESULTS if not r[1]]
 print("\n==== Blender import tests: %d passed, %d failed ====" % (len(RESULTS) - len(failed), len(failed)))
 for name, ok, msg in failed:

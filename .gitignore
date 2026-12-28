@@ -11,3 +11,6 @@ __pycache__/
 # Pacotes gerados (manter só os ZIPs de referência que você escolher
 # versionar; por padrão, nenhum ZIP gerado entra no Git)
 Zips/
+
+sample_output/
+TODO.md

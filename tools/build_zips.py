@@ -30,10 +30,10 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ADDON_DIR = os.path.join(ROOT, "xplane_obj_importer")
 ZIPS_DIR = os.path.join(ROOT, "Zips")
 
-LEGACY_FILES = ["__init__.py", "parser.py", "blender_import.py", "xplane_patch_xp2b.py", "README.md", "LICENSE"]
-EXTENSION_FILES = ["blender_manifest.toml", "__init__.py", "parser.py", "blender_import.py", "xplane_patch_xp2b.py", "README.md", "LICENSE"]
+LEGACY_FILES = ["__init__.py", "parser.py", "blender_import.py", "compat.py", "controller.py", "vrconfig.py", "xplane_patch_xp2b.py", "README.md", "CHANGELOG.md", "LICENSE"]
+EXTENSION_FILES = ["blender_manifest.toml", "__init__.py", "parser.py", "blender_import.py", "compat.py", "controller.py", "vrconfig.py", "xplane_patch_xp2b.py", "README.md", "CHANGELOG.md", "LICENSE"]
 # Documentation lives at the repository root and is copied into the archives.
-ROOT_DOCS = {"README.md", "LICENSE"}
+ROOT_DOCS = {"README.md", "CHANGELOG.md", "LICENSE"}
 
 
 def source_for(name: str) -> str:
@@ -70,6 +70,7 @@ def check_manifest(version: str) -> None:
 
 def add_file(zf: zipfile.ZipFile, arcname: str, source: str) -> None:
     info = zipfile.ZipInfo(arcname, date_time=FIXED_DATE_TIME)
+    info.create_system = 3  # Stable ZIP metadata on Windows and Linux.
     info.compress_type = zipfile.ZIP_DEFLATED
     info.external_attr = 0o644 << 16
     with open(source, "rb") as handle:
@@ -111,7 +112,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--replace", action="store_true", help="overwrite ZIPs that already exist for this version")
     parser.add_argument("--out-dir", default=ZIPS_DIR, help="output folder (default: Zips/)")
-    parser.add_argument("--legacy-only", action="store_true", help="Build only for Blender 4.1")
+    parser.add_argument("--legacy-only", action="store_true", help="Build only for Blender 3.6 to 4.1")
     args = parser.parse_args()
 
     version = read_version()

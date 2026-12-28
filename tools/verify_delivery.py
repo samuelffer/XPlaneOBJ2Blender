@@ -12,7 +12,7 @@ Runs, in order:
 Example:
   python tools/verify_delivery.py ^
       --blender41 "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Blender\\blender.exe" ^
-      --blender42 "D:\\DevTools\\blender-4.2.23-windows-x64\\blender.exe" --rebuild
+      --blender42 "D:\\DevTools\\Blender\\blender-4.2.23-windows-x64\\blender.exe" --rebuild
 
 Requires X-Plane 11 under XP_AIRCRAFT_ROOT (default path below) for steps 3, 5, 6.
 Exit code 0 only if every executed step passes.
@@ -111,7 +111,9 @@ def verify_zip_static(path, prefix, version):
             init = zf.read(init_name).decode("utf-8")
             if f'"version": ({", ".join(version.split("."))})' not in init:
                 problems.append("bl_info version mismatch")
-            if '"blender": (4, 1, 0)' not in init:
+            if not any(n.endswith("/compat.py") or n == "compat.py" for n in names):
+                problems.append("compat.py missing")
+            if '"blender": (3, 6, 0)' not in init:
                 problems.append("bl_info blender minimum changed unexpectedly")
     return names, problems
 
@@ -124,7 +126,9 @@ def main():
     ap.add_argument("--rebuild", action="store_true", help="rebuild ZIPs even if they already exist")
     ap.add_argument("--skip-real", action="store_true", help="skip steps that need X-Plane files")
     ap.add_argument("--skip-41", action="store_true", help="do not run the Blender 4.1 checks")
+    ap.add_argument("--output-dir", help="directory for delivery_report.json")
     args = ap.parse_args()
+    report_path = os.path.join(args.output_dir, "delivery_report.json") if args.output_dir else REPORT
 
     version = read_version()
     legacy_zip = os.path.join(ZIPS, f"xplane-obj-importer-{version}-blender41-legacy.zip")
@@ -142,11 +146,11 @@ def main():
     # ---- 2/3. Blender 4.1 test suites ------------------------------------
     if not args.skip_41 and os.path.isfile(args.blender41):
         run_logged(results, "Blender 4.1 integration tests",
-                   [args.blender41, "--background", "--factory-startup", "--python", "tests/test_blender_import.py"],
+                   [args.blender41, "--background", "--factory-startup", "--python-exit-code", "1", "--python", "tests/test_blender_import.py"],
                    patterns=[r"^(PASS|FAIL|====|  FAILED)"])
         if not args.skip_real:
             run_logged(results, "Blender 4.1 real X-Plane 11 models",
-                       [args.blender41, "--background", "--factory-startup", "--python", "tests/real_models_blender.py"],
+                       [args.blender41, "--background", "--factory-startup", "--python-exit-code", "1", "--python", "tests/real_models_blender.py"],
                        env={"XP_AIRCRAFT_ROOT": args.xp_root},
                        patterns=[r"^(OK|FAIL|SKIP|====|  FAILED)"], timeout=1800)
 
@@ -181,7 +185,7 @@ def main():
         os.makedirs(os.path.join(prof, "config"), exist_ok=True)
         os.makedirs(os.path.join(prof, "scripts"), exist_ok=True)
         run_logged(results, "Blender 4.1 clean-profile legacy install + import",
-                   [args.blender41, "--background", "--factory-startup", "--python", "tests/test_install.py",
+                   [args.blender41, "--background", "--factory-startup", "--python-exit-code", "1", "--python", "tests/test_install.py",
                     "--", "legacy", legacy_zip, sample_obj],
                    env={"BLENDER_USER_CONFIG": os.path.join(prof, "config"),
                         "BLENDER_USER_SCRIPTS": os.path.join(prof, "scripts")},
@@ -204,7 +208,7 @@ def main():
                        patterns=[r"."], timeout=300)
             # 6b. integration tests directly on 4.2
             run_logged(results, "Blender 4.2 integration tests",
-                       [b42, "--background", "--factory-startup", "--python", "tests/test_blender_import.py"],
+                       [b42, "--background", "--factory-startup", "--python-exit-code", "1", "--python", "tests/test_blender_import.py"],
                        patterns=[r"^(PASS|FAIL|====|  FAILED)"])
             # 6c. clean-profile extension install + real import
             if os.path.isfile(sample_obj):
@@ -212,18 +216,22 @@ def main():
                 shutil.rmtree(resdir, ignore_errors=True)
                 os.makedirs(resdir, exist_ok=True)
                 env42 = {"BLENDER_USER_RESOURCES": resdir}
+                for kind in ("CONFIG", "SCRIPTS", "EXTENSIONS", "DATAFILES"):
+                    subdir = os.path.join(resdir, kind.lower())
+                    os.makedirs(subdir, exist_ok=True)
+                    env42["BLENDER_USER_" + kind] = subdir
                 inst = run_logged(results, "Blender 4.2 extension install-file",
                                   [b42, "--command", "extension", "install-file", "-r", "user_default", "-e", extension_zip],
                                   env=env42, patterns=[r"."], timeout=300)
                 if inst["ok"]:
                     run_logged(results, "Blender 4.2 clean-profile extension import",
-                               [b42, "--background", "--factory-startup", "--python", "tests/test_install.py",
+                               [b42, "--background", "--factory-startup", "--python-exit-code", "1", "--python", "tests/test_install.py",
                                 "--", "extension", extension_zip, sample_obj,
                                 "bl_ext.user_default.xplane_obj_importer"],
                                env=env42, patterns=[r"^(INSTALL-CHECK|  imported|WARNING: extension|Error|Traceback)"])
                     if not args.skip_real:
                         run_logged(results, "Blender 4.2 real X-Plane 11 models",
-                                   [b42, "--background", "--factory-startup", "--python", "tests/real_models_blender.py"],
+                                   [b42, "--background", "--factory-startup", "--python-exit-code", "1", "--python", "tests/real_models_blender.py"],
                                    env=env42, patterns=[r"^(OK|FAIL|SKIP|====|  FAILED)"], timeout=1800)
 
     failed = [name for name, res in results.items() if isinstance(res, dict) and res.get("ok") is False]
@@ -236,11 +244,11 @@ def main():
         "failed": failed,
         "results": results,
     }
-    os.makedirs(os.path.dirname(REPORT), exist_ok=True)
-    with open(REPORT, "w", encoding="utf-8") as handle:
+    os.makedirs(os.path.dirname(report_path), exist_ok=True)
+    with open(report_path, "w", encoding="utf-8") as handle:
         json.dump(report, handle, indent=2, ensure_ascii=False)
     print("\n==== Delivery verification: %d checks, %d failed -> %s ====" % (
-        sum(1 for v in results.values() if isinstance(v, dict) and "ok" in v), len(failed), REPORT))
+        sum(1 for v in results.values() if isinstance(v, dict) and "ok" in v), len(failed), report_path))
     for name in failed:
         print("  FAILED:", name)
     return 1 if failed else 0

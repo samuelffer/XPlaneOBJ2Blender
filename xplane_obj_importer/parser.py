@@ -192,6 +192,52 @@ def _strip_comment_tokens(tokens: Sequence[str]) -> List[str]:
     return out
 
 
+# 0.14.0 (B1) / 0.14.1 (Fix A): XP12 photometric LIGHT_PARAM
+# intensities carry a candela suffix, e.g. ``765000cd``.  XPlane2Blender
+# validates every LIGHT_PARAM token with float() in
+# ``XPlaneLight.collect`` and cancels the WHOLE export (0 bytes) over
+# one such token — which is why 0.14.0 (B1) stripped the suffix at
+# parse time and kept only the number.  That made the re-export write
+# plain intensities, which X-Plane 12 reads as legacy brightness, so
+# photometric lights rendered as giant glows (F-14, 2026-12-27).
+# 0.14.1 (Fix A) keeps the suffix: the parser records the tokens
+# verbatim and flags the record (``LightRecord.photometric_cd``), and
+# the bundled XP2B patch (hook P13 in ``xplane_patch_xp2b``) strips
+# the suffix only for the duration of XP2B's own float() validation,
+# so the verbatim ``Ncd`` token is what the exporter writes.  No
+# intensity value is invented or changed.
+_PHOTOMETRIC_CD_RE = re.compile(
+    r"^([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)cd$")
+
+
+def _strip_photometric_suffix(token: str) -> Tuple[str, bool]:
+    """Strip a trailing ``cd`` (candela) unit from a numeric token.
+
+    Returns ``(token, changed)``; non-numeric tokens pass through
+    untouched (``g1000n1`` etc. are datarefs, not intensities).
+
+    0.14.1 (Fix A): kept for the importer's fallback path — when the
+    P13 patch hook cannot install, the Blender side strips the suffix
+    (the 0.14.0 behaviour) instead of letting the export fail.  The
+    parser itself no longer strips: ``LightRecord.params`` keeps the
+    suffix verbatim."""
+    match = _PHOTOMETRIC_CD_RE.match(token)
+    if match is None:
+        return token, False
+    return match.group(1), True
+
+
+def strip_photometric_suffixes(params: str) -> str:
+    """Strip every ``cd`` suffix from a LIGHT_PARAM params string.
+
+    0.14.1 (Fix A): the fallback used by the Blender side when the P13
+    patch hook is not active — the 0.14.0 (B1) behaviour, kept so an
+    export can still succeed (without the unit) instead of failing.
+    Non-numeric tokens pass through untouched."""
+    return " ".join(
+        _strip_photometric_suffix(tok)[0] for tok in params.split())
+
+
 # Typed ATTR_manip_* subtypes (XPlane2Blender 4.5.0, xplane_constants.py).
 # "drag_axis_detent" / "drag_rotate_detent" are NOT file keywords: the file
 # writes drag_axis / drag_rotate plus ATTR_axis_detented (or a detent bone),
@@ -248,11 +294,19 @@ class MaterialSpec:
     # channel, auto_adjust, optional luminance).  ``cockpit_device``
     # is None unless an ATTR_cockpit_device line set it.
     hud_glass: bool = False
+    # 0.14.1 (FIX-B): legacy ATTR_cockpit_hud (the F-14's HUD quad).
+    # Stock XPlane2Blender declares the attribute but never sets it,
+    # so the re-export drops it; the importer keeps it on the
+    # material (xplane_cockpit_hud) and the P13 patch hook restores
+    # it at export time.  Like hud_glass it joins the bucket key.
+    cockpit_hud: bool = False
     cockpit_luminance: Optional[int] = None
     cockpit_device: Optional[Tuple[str, int, int, bool, Optional[int]]] = None
     diffuse: Tuple[float, float, float] = (1.0, 1.0, 1.0)
     emission: Tuple[float, float, float] = (0.0, 0.0, 0.0)
     shiny: float = 0.0
+    # 0.14.2: ATTR_shiny_rat explicitly set for this batch (see _State).
+    shiny_set: bool = False
     specular: float = 0.0
     cull: bool = True
     blend_mode: str = "blend"  # blend | glass | no_blend | shadow
@@ -428,6 +482,16 @@ class LightRecord:
     lod: int = 0
     pending: bool = False
     static_orientation: Optional[Tuple[float, ...]] = None
+    # 0.13.0: 1-based source line of the LIGHT_* line (0 for VLIGHT
+    # table rows, which have no line of their own) — the LIGHT_PARAM
+    # short-list warning names the file AND the line.
+    line_no: int = 0
+    # 0.14.1 (Fix A): True when any LIGHT_PARAM parameter token carried
+    # an XP12 photometric "cd" suffix (e.g. ``765000cd``).  The suffix
+    # is kept verbatim in ``params``; the Blender side writes it back
+    # through the P13 patch hook, or strips it (0.14.0 fallback) when
+    # that hook is not active.
+    photometric_cd: bool = False
 
 
 @dataclass
@@ -810,16 +874,22 @@ def normalize_texture_path(name: str) -> Optional[str]:
 
 class _State:
     __slots__ = (
-        "diffuse", "emission", "shiny", "cull", "blend_on", "alpha_cutoff",
+        "diffuse", "emission", "shiny", "shiny_set", "cull", "blend_on", "alpha_cutoff",
         "cockpit_mode", "cockpit_region", "shadow_blend", "solid_camera",
         "hard_surface", "hard_deck", "poly_os", "shadow_local", "draped",
-        "shade", "hud_glass", "cockpit_luminance", "cockpit_device",
+        "shade", "hud_glass", "cockpit_hud", "cockpit_luminance", "cockpit_device",
     )
 
     def __init__(self, blend_on: bool, alpha_cutoff: float = 0.5):
         self.diffuse = (1.0, 1.0, 1.0)
         self.emission = (0.0, 0.0, 0.0)
         self.shiny = 0.0
+        # 0.14.2: whether ATTR_shiny_rat was explicitly set for the
+        # current batch.  A batch with an explicit 0 is matte even
+        # under a nonzero GLOBAL_specular (per-batch state overrides
+        # the file-global default); a batch that never set it reads
+        # the global.  The float alone cannot tell the two apart.
+        self.shiny_set = False
         self.cull = True
         self.blend_on = blend_on
         self.alpha_cutoff = alpha_cutoff
@@ -846,6 +916,9 @@ class _State:
         # parameters (None unless ATTR_cockpit_device set them).
         # ATTR_reset does not touch any of them.
         self.hud_glass = False
+        # 0.14.1 (FIX-B): legacy ATTR_cockpit_hud (per-batch, like
+        # hud_glass; ATTR_reset does not touch it).
+        self.cockpit_hud = False
         self.cockpit_luminance = None
         self.cockpit_device = None
 
@@ -855,6 +928,7 @@ class _State:
         self.diffuse = (1.0, 1.0, 1.0)
         self.emission = (0.0, 0.0, 0.0)
         self.shiny = 0.0
+        self.shiny_set = False
 
 
 def _keys_value_at(keys: List[Tuple[float, Tuple[float, ...]]], value: float) -> Tuple[float, ...]:
@@ -1024,6 +1098,7 @@ def parse_xplane_obj(
     path: str,
     *,
     include_hidden: bool = False,
+    preserve_clickspots: bool = True,
     apply_animation_pose: bool = True,
     animation_value: Optional[float] = None,
     collect_animations: bool = False,
@@ -1038,6 +1113,8 @@ def parse_xplane_obj(
         File to read.
     include_hidden:
         Include geometry in the ATTR_draw_disable state.
+    preserve_clickspots:
+        Keep hidden manipulators for roundtrip unless importing only visible meshes.
     apply_animation_pose:
         Apply the static ANIM_trans/ANIM_rotate placement transforms (the
         constant transforms that XPlane2Blender emits around animated parts,
@@ -1179,6 +1256,9 @@ def parse_xplane_obj(
     # Lights recorded while a keyed block is pending: resolved to the node's
     # index when the block closes (see ANIM_*_end handlers).
     lights_pending: List[int] = []
+    # 0.14.1 (Fix A): count of LIGHT_PARAM intensity tokens whose XP12
+    # photometric "cd" suffix was preserved verbatim in the record.
+    cd_preserved = 0
     in_lod = False
     lod_index = 0  # 0 = pre-LOD geometry + first (nearest) LOD
     draw_enabled = [True]
@@ -1493,7 +1573,7 @@ def parse_xplane_obj(
             map_normal_tex, material_gloss_tex,
             round(state.diffuse[0], 4), round(state.diffuse[1], 4), round(state.diffuse[2], 4),
             round(state.emission[0], 4), round(state.emission[1], 4), round(state.emission[2], 4),
-            round(state.shiny, 4), round(global_specular[0], 4),
+            round(state.shiny, 4), state.shiny_set, round(global_specular[0], 4),
             state.cull, blend_mode, round(state.alpha_cutoff, 4),
             state.cockpit_mode, state.cockpit_region, metalness,
             draw_disabled, state.solid_camera,
@@ -1505,7 +1585,8 @@ def parse_xplane_obj(
             # 0.12.0 (DESIGN-0.12 §0.2/§5.1/§5.3/§5.5): HUD state,
             # cockpit luminance and the cockpit-device tuple are
             # per-material XP2B state too.
-            state.hud_glass, state.cockpit_luminance, state.cockpit_device,
+            state.hud_glass, state.cockpit_hud, state.cockpit_luminance,
+            state.cockpit_device,
         )
         mat_id = material_map.get(key)
         if mat_id is None:
@@ -1522,6 +1603,7 @@ def parse_xplane_obj(
                 diffuse=state.diffuse,
                 emission=state.emission,
                 shiny=state.shiny,
+                shiny_set=state.shiny_set,
                 specular=global_specular[0],
                 cull=state.cull,
                 blend_mode=blend_mode,
@@ -1538,6 +1620,7 @@ def parse_xplane_obj(
                 draped=state.draped,
                 shade=state.shade,
                 hud_glass=state.hud_glass,
+                cockpit_hud=state.cockpit_hud,
                 cockpit_luminance=state.cockpit_luminance,
                 cockpit_device=state.cockpit_device,
             ))
@@ -1573,7 +1656,7 @@ def parse_xplane_obj(
             return
         result.triangle_count += ntri
         draw_disabled = not draw_enabled[0]
-        if not include_hidden and draw_disabled and active_manip is None:
+        if not include_hidden and draw_disabled and (active_manip is None or not preserve_clickspots):
             # 0.10.0: hidden triangles WITHOUT a manipulator are still
             # skipped, as in 0.9.0.  Hidden triangles WITH a manipulator
             # are click-spots: emit them (as no-draw geometry, see the
@@ -2256,6 +2339,7 @@ def parse_xplane_obj(
         elif keyword == "ATTR_shiny_rat":
             if len(parts) >= 2:
                 state.shiny = max(0.0, _as_float(parts[1]))
+                state.shiny_set = True
         elif keyword == "ATTR_no_cull":
             state.cull = False
         elif keyword == "ATTR_cull":
@@ -2279,6 +2363,14 @@ def parse_xplane_obj(
             state.hud_glass = True
         elif keyword == "ATTR_hud_reset":
             state.hud_glass = False
+        elif keyword == "ATTR_cockpit_hud":
+            # 0.14.1 (FIX-B): legacy HUD-quad attribute (the F-14's
+            # F-14D_hud_image.obj).  Not in the current OBJ8 spec and
+            # unknown to stock XPlane2Blender, which declares it but
+            # never writes it — carried on the material instead (see
+            # MaterialSpec.cockpit_hud) and restored by the P13 patch
+            # hook at export time.  There is no *_reset form for it.
+            state.cockpit_hud = True
         elif keyword == "ATTR_cockpit":
             state.cockpit_mode = "cockpit"
             result.is_cockpit = True
@@ -2454,7 +2546,19 @@ def parse_xplane_obj(
                 record: Optional[LightRecord] = None
                 if keyword == "LIGHT_PARAM":
                     if len(parts) >= 5:
-                        params = " ".join(_strip_comment_tokens(parts[5:]))
+                        # 0.14.1 (Fix A): keep the XP12 photometric "cd"
+                        # suffix verbatim in the params (e.g. 765000cd)
+                        # — 0.14.0 (B1) stripped it here and the
+                        # re-export lost the unit.  Only the flag is
+                        # recorded; the P13 patch hook strips the suffix
+                        # for XP2B's float() validation at export time.
+                        tokens = _strip_comment_tokens(parts[5:])
+                        photometric = any(
+                            _PHOTOMETRIC_CD_RE.match(tok) is not None
+                            for tok in tokens)
+                        if photometric:
+                            cd_preserved += 1
+                        params = " ".join(tokens)
                         if not params:
                             # XPlane2Blender cancels the whole export over an
                             # empty parameter box: record, warn, do not import.
@@ -2469,7 +2573,8 @@ def parse_xplane_obj(
                                 kind="param", name=parts[1], position=pos,
                                 world_position_blender=_light_world_blender(*pos),
                                 params=params, node=anim_tip, lod=lod_index,
-                                pending=pending_block,
+                                pending=pending_block, line_no=line_no,
+                                photometric_cd=photometric,
                             )
                     else:
                         result.warnings.append(f"Line {line_no}: malformed LIGHT_PARAM ignored")
@@ -2480,7 +2585,7 @@ def parse_xplane_obj(
                             kind="named", name=parts[1], position=pos,
                             world_position_blender=_light_world_blender(*pos),
                             node=anim_tip, lod=lod_index,
-                            pending=pending_block,
+                            pending=pending_block, line_no=line_no,
                         )
                     else:
                         result.warnings.append(f"Line {line_no}: malformed LIGHT_NAMED ignored")
@@ -2495,7 +2600,7 @@ def parse_xplane_obj(
                             world_position_blender=_light_world_blender(*pos),
                             params=" ".join(_strip_comment_tokens(parts[4:])),
                             node=anim_tip, lod=lod_index,
-                            pending=pending_block,
+                            pending=pending_block, line_no=line_no,
                         )
                     else:
                         result.warnings.append(f"Line {line_no}: malformed {keyword} ignored")
@@ -3141,6 +3246,16 @@ def parse_xplane_obj(
     result.index_count = len(indices)
     result.material_specs = material_specs
     result.face_materials = face_materials
+    if cd_preserved:
+        # 0.14.1 (Fix A): one summary warning, not one per line — a lights
+        # file can carry 54 such intensities.
+        result.warnings.append(
+            f"{cd_preserved} LIGHT_PARAM intensit"
+            f"{'y' if cd_preserved == 1 else 'ies'} carried an XP12 "
+            "photometric 'cd' (candela) suffix; the suffix is preserved "
+            "in the light record and restored on re-export by the "
+            "XP2B patch hook (P13), which strips it only for "
+            "XPlane2Blender's own float() validation")
     if progress is not None:
         progress(total_lines, total_lines)
     if not material_specs:
@@ -3319,21 +3434,36 @@ class ParsedAcf:
     ``slots`` holds every slot in numeric order (including duplicates and
     missing files); :meth:`unique_slots` dedupes by normcased resolved
     path, keeping the lowest slot.  ``missing`` lists the raw paths that
-    resolved nowhere (deduped, in slot order).  ``section_counts`` holds
-    the declared ``P <section>/count`` values that were present in the
-    file (only sections that exist in the file are keys).
+    resolved nowhere (deduped, in slot order).  ``unreferenced`` lists
+    the *.obj files under the aircraft folder that no slot points at
+    (0.14.1, FIX-B).  ``section_counts`` holds the declared
+    ``P <section>/count`` values that were present in the file (only
+    sections that exist in the file are keys).
     """
 
     path: str
     slots: List[AcfSlot] = field(default_factory=list)
     count_declared: Optional[int] = None
     missing: List[str] = field(default_factory=list)
+    # 0.14.1 (FIX-B): absolute paths of *.obj files found anywhere
+    # under the aircraft folder that no .acf slot references (the
+    # F-14's F-14D_hud_image.obj — a legacy HUD quad X-Plane 12 never
+    # loads, but which still ships in the aircraft folder).  Sorted,
+    # absolute, deduped against the resolved slot paths.  The .acf
+    # operator imports them anyway so the roundtrip is complete.
+    unreferenced: List[str] = field(default_factory=list)
     skipped_non_obj: List[str] = field(default_factory=list)
     section_counts: Dict[str, int] = field(default_factory=dict)
     lights: List[AcfLight] = field(default_factory=list)
     has_panel_3d: bool = False
     has_panel_2d: bool = False
     warnings: List[str] = field(default_factory=list)
+    # 0.13.0: the aircraft's centre of gravity in feet, in the
+    # authoring-point frame (``acf/_cgY``, ``acf/_cgZ``; X is the middle
+    # of ``acf/_cgX_lft`` / ``acf/_cgX_rgt``, 0.0 when both are absent).
+    # None when the file carries no CG keys at all — the _vrconfig.txt
+    # origin then falls back to "coordinates used as they are".
+    cg: Optional[Tuple[float, float, float]] = None
 
     @property
     def unique_slots(self) -> List[AcfSlot]:
@@ -3447,7 +3577,10 @@ def parse_acf(path: str) -> ParsedAcf:
     ``_v10_att_the/psi/phi_ref`` (degrees) and the optional
     ``_obj_hide_dataref``.  Also reads the aircraft-level ``_lite`` lights
     (type, rgb, position, direction, width, range) into
-    ``ParsedAcf.lights``.  Paths resolve with
+    ``ParsedAcf.lights`` and the centre of gravity (``acf/_cgY``,
+    ``acf/_cgZ``, ``acf/_cgX_lft``/``acf/_cgX_rgt``) into
+    ``ParsedAcf.cg`` (feet, authoring-point frame; None when the file
+    carries no CG keys at all).  Paths resolve with
     :func:`_resolve_acf_obj_path` (verbatim, then bare filename, then
     case-insensitive).  Missing files are collected in ``missing``
     (never fatal).  Binary .acf files (NUL byte in the first 1024 bytes)
@@ -3471,6 +3604,7 @@ def parse_acf(path: str) -> ParsedAcf:
     aircraft_dir = os.path.dirname(path)
     fields: Dict[int, Dict[str, str]] = {}
     lite_fields: Dict[int, Dict[str, str]] = {}
+    cg_fields: Dict[str, float] = {}
 
     for raw_line in text.splitlines():
         line = raw_line.strip()
@@ -3489,6 +3623,15 @@ def parse_acf(path: str) -> ParsedAcf:
             continue
         key = parts[1]
         value = _acf_unquote(parts[2]) if len(parts) > 2 else ""
+        if key in ("acf/_cgY", "acf/_cgZ", "acf/_cgX_lft", "acf/_cgX_rgt"):
+            # 0.13.0: the CG (feet, authoring-point frame) — the origin
+            # a _vrconfig.txt measures from unless it sets REF_POINT_ACF.
+            # A non-numeric value is ignored, like an absent key.
+            try:
+                cg_fields[key] = float(value)
+            except ValueError:
+                pass
+            continue
         if key == "_obja/count":
             result.count_declared = _as_int(value)
             continue
@@ -3505,6 +3648,18 @@ def parse_acf(path: str) -> ParsedAcf:
         if lite_match:
             lite_index = int(lite_match.group(1))
             lite_fields.setdefault(lite_index, {})[lite_match.group(2)] = value
+
+    # 0.13.0: CG from the top-level keys (feet, authoring-point frame).
+    # X is the middle of the _cgX_lft/_cgX_rgt range, 0.0 when both are
+    # absent; the CG is None when the file carries neither _cgY nor _cgZ
+    # (a hand-written .acf, or a shape we do not know).
+    if "acf/_cgY" in cg_fields or "acf/_cgZ" in cg_fields:
+        cg_x = 0.0
+        if "acf/_cgX_lft" in cg_fields and "acf/_cgX_rgt" in cg_fields:
+            cg_x = (cg_fields["acf/_cgX_lft"]
+                    + cg_fields["acf/_cgX_rgt"]) / 2.0
+        result.cg = (cg_x, cg_fields.get("acf/_cgY", 0.0),
+                     cg_fields.get("acf/_cgZ", 0.0))
 
     for lite_index in sorted(lite_fields):
         entry = lite_fields[lite_index]
@@ -3574,6 +3729,30 @@ def parse_acf(path: str) -> ParsedAcf:
         result.warnings.append(
             f"_obja/count declares {result.count_declared} objects, "
             f"but {len(result.slots)} slots with a file were found")
+
+    # 0.14.1 (FIX-B): unreferenced OBJs in the aircraft folder.
+    # X-Plane loads only what the .acf lists, so these files never
+    # reach the sim — but they ship in the aircraft folder, and a
+    # whole-aircraft import that silently drops them exports an
+    # incomplete aircraft.  Walk the aircraft folder (skipping
+    # dot-directories) and keep every *.obj no slot resolved to.
+    referenced = {
+        os.path.normcase(os.path.normpath(slot.resolved_path))
+        for slot in result.slots if slot.resolved_path is not None
+    }
+    found_unreferenced = []
+    for dirpath, dirnames, filenames in os.walk(aircraft_dir):
+        dirnames[:] = sorted(d for d in dirnames
+                             if not d.startswith("."))
+        for filename in sorted(filenames):
+            if not filename.lower().endswith(".obj"):
+                continue
+            candidate = os.path.abspath(
+                os.path.join(dirpath, filename))
+            if os.path.normcase(os.path.normpath(candidate)) \
+                    not in referenced:
+                found_unreferenced.append(candidate)
+    result.unreferenced = found_unreferenced
     return result
 
 

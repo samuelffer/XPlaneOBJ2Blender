@@ -1,7 +1,79 @@
-# Changelog
+# Histórico de versões do X-Plane OBJ Importer
 
-Histórico de versões (release notes) do X-Plane OBJ Importer.
-Os relatórios detalhados de verificação citados aqui (`test/reports/`) não são versionados; os números abaixo são os medidos na validação de cada versão.
+O guia de uso atual está no [README](README.md). As versões anteriores descrevem o comportamento da época.
+
+## 1.0.0 — Compatibilidade com Blender 3.6 a 4.5
+
+Versão preparada para o primeiro lançamento público como **1.0.0**. A base de testes 0.17.0 foi renumerada sem alterações funcionais no importador. As matrizes de Linux e Windows mantêm o identificador dos testes originais. Os resultados detalhados abaixo são da VM Ubuntu.
+
+- **Slotted Actions no 4.4/4.5 (B1):** novo `xplane_obj_importer/compat.py` — `new_action` cria o slot explicitamente (`id_type="OBJECT"`, nome do objeto), vincula `animation_data.action_slot` e escreve as F-curves via channelbag do slot; se o channelbag falhar, cai para o proxy legado com o slot já vinculado. Sem isso o rig importado não animava no 4.4/4.5 (falha silenciosa medida nas sondas). Em < 4.4 o caminho legado é usado sem alteração.
+- **Instalação no 3.6 (B2):** `bl_info` agora declara `"blender": (3, 6, 0)` e versão `(1, 0, 0)`.
+- **Normais customizadas no 3.6/4.0 (B3):** `compat.set_custom_normals` liga `use_auto_smooth` quando a instância o tem, nos dois pontos de `normals_split_custom_set`; sem isso as normais importadas eram ignoradas no 3.6/4.0 e o re-export divergia.
+- **Manifesto sincronizado (B4):** `blender_manifest.toml` marca `version = "1.0.0"` (`blender_version_min = "4.2.0"` já estava correto); o build do pacote Extension passa no `check_manifest`.
+- **ShaderNodeMix (A1):** o nó `ShaderNodeMixRGB` (legado desde 4.0) foi substituído por `ShaderNodeMix` RGBA/MULTIPLY via `compat.new_mix_rgb`, com sockets localizados por `identifier` (fallback no índice medido).
+- **Empacotamento (A2):** `tools/build_zips.py` inclui `compat.py` nos dois pacotes; o Legacy serve 3.6/4.0/4.1 e o Extension 4.2+.
+- **Shim central (A3):** `compat.py` concentra todas as decisões de versão (`IS_42_PLUS`, `HAS_SLOTTED_ACTIONS`, `HAS_AUTO_SMOOTH`); nenhum `bpy.app.version` resta fora dele.
+- **Energia de luzes (A4):** medida, sem mudança — energia padrão Point/Spot é 10.0 em todas as versões e o XP2B restaura os tokens RGBA originais verbatim na exportação; o round-trip não diverge entre versões.
+- **`LICENSE` restaurado** na raiz (GPL-3.0, sha256 `3972dc97…`, idêntico ao do ZIP 0.16.0).
+- **Resultados medidos por versão (todas iguais):** parser 220/220, integração 87/87, roundtrip 115/115, VR 14/14, controller 3x PASS, Static Model 3x PASS, HUD/Prefill 2/2, NML 7/7, pintura de invisíveis 4/4, guarda estrutural XP2B 4/4, instalação limpa OK, modo sem XP2B 4/4. Aeronaves reais idênticas nas 7 versões: SF-50 (306 malhas / 116.929 tris / 156 empties / 156 actions), C172SP (688 / 207.442 / 319 / 319), B737-800 (1.257 / 836.377 / 1.110 / 1.110), F-14D (298 / 238.836 / 178 / 178). Geometria (posições VT) bit-idêntica nas 7 versões; as exportações do controller diferem só em normais (<= 5,8e-4 abs.) e no cabeçalho.
+- **Correção de harness (só testes, sem tocar o importador):** os testes usavam os nomes de sockets do Principled do 4.x (`"Emission Color"`, `"Specular IOR Level"`), que no 3.6 se chamam `"Emission"` e `"Specular"` — helper `bsdf_input` em `tests/test_blender_import.py` (4 usos) e `tools/extra-tests/test_nml_014.py` (5 usos); 3.6.23 passou de integração 85/87 e NML 2/7 para 87/87 e 7/7.
+- **Blender 5.x fora do escopo.** Blender 2.80–3.5 só mapeados, sem promessa de suporte.
+
+## 0.16.0
+
+- OBJ e ACF oferecem **Static Model** ao desativar **Automatic Configuration**. A interface manual deixa de exibir os ajustes de pose, avaliação de keyframes e rig. As opções antigas continuam disponíveis para scripts.
+- O modo estático mantém malhas, UVs, normais e materiais. Omite animações, auxiliares de rodas, luzes e referências VR. Sem **Include Hidden Geometry**, também omite as superfícies de clique invisíveis. O ACF relata separadamente os OBJ sem malha solicitada.
+- O painel de datarefs usa um único título com o indicador Beta e encurta o nome em barras estreitas. Não altera a largura da barra lateral.
+- O README passa a ser o guia de uso. O histórico migrou para este arquivo e o TODO reúne as pendências.
+- Testes de importação estática, largura do cabeçalho e instalação. A amostra de VR usa quebras de linha explícitas para a comparação de texto no Windows.
+
+## Novidades da 0.15.0
+
+### Dataref Animation Controller (Beta)
+
+Na viewport 3D, pressione **N** e abra **X-Plane**. Expanda os grupos pelo caminho do dataref. Por exemplo, em `sim/flightmodel2`, abra `controls` para acessar `wingsweep_ratio` quando disponível.
+
+- Cada slider percorre a timeline daquele dataref, de 0% (quadro 0) a 100% (quadro 100 ou último quadro posterior). O percentual indica o avanço na animação, não o valor físico do dataref.
+- Os controles de rotação e translação com o mesmo caminho completo na cena respondem juntos, inclusive em objetos distintos. Índices diferentes permanecem independentes. Use cenas separadas para aeronaves com caminhos idênticos.
+- **Reset to Timeline** restaura a pose do quadro atual. Mover a timeline, salvar ou iniciar a amostragem de quadros na exportação também encerra a prévia. Ela não grava keyframes. Encerre a prévia antes de editar o rig.
+- Requer um rig animado do importador. Geometria estática, regras de visibilidade isoladas e lógica de plugins externos não geram sliders. A prévia reproduz as curvas importadas e não simula sistemas da aeronave.
+
+## Novidades da 0.14.3
+
+- O ACF ignora os modelos marcados como Wreckage e informa a quantidade no relatório. O Prefill continua em aramado e participa da exportação.
+- **Include Unreferenced Objects** permanece ligado por padrão. Modelos como os armamentos do F-14 continuam na origem do próprio OBJ, sem montagem automática nos pilones.
+- Os painéis OBJ e ACF têm seções recolhíveis e controles em inglês. Desative **Automatic Configuration** para ajustar o rig ou a pose manualmente.
+- O menu de importação mostra apenas OBJ e ACF. Os comandos de empacotamento permanecem disponíveis por Python. Ao exportar para outra pasta, preserve os arquivos de partículas, texturas e decals nos caminhos referenciados.
+
+## Novidades da 0.14.2
+
+- Reexportação de RGBA de luzes personalizadas, orientação de MAGNET e preservação de GLOBAL_specular. Ajuste do teste de posicionamento ACF.
+- Detalhes em test/reports/VERIFY-0.14.2.md.
+
+## Novidades da 0.14.1
+
+- Preservação do sufixo fotométrico cd, Prefill em aramado e importação opcional de OBJ sem referência direta no ACF.
+- Detalhes em test/reports/VERIFY-0.14.1.md.
+
+## Novidades da 0.14.0
+
+- **Decodificação PBR completa do mapa normal:** o `_NML` agora é lido como o X-Plane define — `TEXTURE_NORMAL` simples continua como na 0.13.0 (alpha × `GLOBAL_specular` → Specular); com `NORMAL_METALNESS`, R e G viram a normal (Z reconstruído = 1,0), B vira metalicidade e o alpha vira `1 − brilho` → Rugosidade (sem o link alpha → Specular nesse modo); `TEXTURE_MAP` ganha os mesmos canais a partir dos arquivos `normal` / `material_gloss` / `gloss`. Arquivo `_NML` de 24 bits sem alpha não engana a rugosidade: sem canal alpha, vale o `1 − shiny` uniforme. Só pré-visualização no Blender — a exportação não muda (verificado byte a byte: SF-50 `fuse.obj` e fixture sintético com metalicidade). Levantamento nos arquivos XP12: todos os 43 OBJs com `NORMAL_METALNESS` trazem `GLOBAL_specular 1.0`, então não há modulação do brilho para aplicar.
+- **Opção de importar o `_vrconfig.txt`:** caixinha "Importar configuração de VR (_vrconfig.txt)" nos dois diálogos de importação (`.acf` e OBJ único), ligada por padrão. Desligada, o vrconfig é pulado por completo — sem coleção irmã, sem propriedades `xplane_vrconfig_*`. No OBJ único, o arquivo é procurado na pasta do OBJ (depois nas pastas-pai); sem ele, a opção não tem efeito. Sem exportação de VR.
+- **Compatibilidade de exportação automática:** a caixinha "Export Compatibility with XPlane2Blender" saiu dos dois diálogos — o importador sempre aplica a compatibilidade quando o XPlane2Blender é detectado. Cada importação avisa no relatório: com o XPlane2Blender presente e o patch aplicado, um aviso INFO com a versão detectada e "export compatibility active"; sem ele, ou com o patch recusado, um aviso WARNING com o motivo real. Nada muda no comportamento quando o XPlane2Blender está presente (a compatibilidade já era o padrão ligado).
+- **Malhas invisíveis pintadas na viewport:** lotes `ATTR_draw_disable` ficam verdes com 50% de alpha e lotes `ATTR_solid_camera` vermelhos com 10% (a colisão de câmera vence quando um lote tem os dois), rugosidade 0,3 — igual ao cpuwolf. Só campos de viewport do material que o importador já cria: nenhum `xplane.*` é tocado, nenhuma textura é adicionada (o link da textura é cortado, o nó da imagem fica), nenhuma malha é escondida e nenhum material desenhado é pintado. A exportação é byte-idêntica (fixture sintético e `cockpit_1.obj` real do C172SP, nas duas versões do XPlane2Blender).
+- **`737_lights.obj` re-exporta:** a linha 385 (`airplane_generic_sp` com 5 parâmetros em vez de 6 — falta o INDEX) fazia o XPlane2Blender cancelar a exportação inteira. Agora a luz curta é pulada com aviso alto (arquivo + linha + motivo), sem inventar valor de parâmetro: 25 luzes param + 236 spill, exportação com sucesso.
+- **Desvio de 1,18 mm no `737_lights2.obj` investigado, sem mudança:** a causa é o arredondamento do próprio XPlane2Blender — as chaves de rotação são arredondadas para 5 casas decimais em radianos antes de virar graus — e o importador já escreve os ângulos exatos nas curvas. Numa pose extrema sintética (todos os datarefs em −20 ao mesmo tempo, o que nunca acontece no simulador), uma luz desvia 1,18 mm; o resto fica em ≤2 µm.
+- Testes: parser 215, integração no Blender 87/87 nas duas versões, vrconfig 13, mapa normal 7, pintura de invisíveis 4, roundtrip 114/114 + controle negativo nas duas versões, `.acf` Laminar 7/7 (2.571.063 triângulos, 6.274 malhas) — idênticos aos da 0.13.0 onde a contagem não cresceu.
+
+## Novidades da 0.13.0
+
+- **`_vrconfig.txt` lido na importação do `.acf`:** o arquivo de VR da aeronave (hotspots de teleporte e overrides de manipuladores) agora é lido em vez de listado como ignorado. Cada hotspot vira uma câmera (ponto dos olhos; STANDING soma 1,70 m de altura dos olhos, só pré-visualização) e uma caixa de arame do AABB, numa coleção irmã `<stem>_vrconfig.txt` fora de qualquer raiz de exportação — nada dela vai para um `.obj` exportado. O texto integral do arquivo, a origem usada (CG do `.acf`, ponto de autoria ou CG antigo via `REF_POINT_ACF`), os hotspots, os blocos de manipulador resolvidos e os não resolvidos ficam guardados nas propriedades `xplane_vrconfig_*` da coleção. Falha no vrconfig nunca aborta a importação do `.acf`. Sem write-back, sem UI de edição.
+- **Correção do cache do XPlane2Blender na segunda exportação (F1):** o patch em memória agora limpa o cache `_all_keyframe_infos` antes de cada exportação direta (API singular), então importar → exportar → importar → exportar numa mesma sessão mantém as animações na segunda exportação. O hook é opcional (se o cache ou a função não existirem, só ele é pulado) e não toca o caminho do operador de exportação, que já limpa o cache sozinho.
+- **Aviso de `LIGHT_PARAM` curto:** uma linha `LIGHT_PARAM` com menos parâmetros do que o `LIGHT_PARAM_DEF` exige (ex.: falta o INDEX) agora avisa alto na importação, com arquivo e linha — o XPlane2Blender cancela a exportação inteira por causa dela. A luz continua sendo importada.
+- **Centro de gravidade do `.acf`:** `parse_acf` agora lê `acf/_cgY`, `acf/_cgZ` e `acf/_cgX_lft`/`_cgX_rgt` (origem dos hotspots do vrconfig).
+- **Posicionamento do `.acf` nunca vaza para a exportação (F2):** o Fix B emitia o bloco estático da raiz para qualquer raiz movida — inclusive uma raiz movida só pelo posicionamento do `.acf` na importação, o que gravaria o offset do slot dentro do OBJ (e duplicaria o deslocamento ao re-anexar no mesmo slot). O patch agora subtrai o offset de posicionamento registrado na raiz antes de emitir o bloco: raiz só com o posicionamento não emite nada, e um movimento a mais feito pelo usuário exporta só o residual. Raiz movida à mão (GNS/horizonte) continua exportando a posição, como antes.
+- **Mapa normal (`_NML`) alimenta o especular:** o canal alpha do mapa normal — que no X-Plane é o mapa de especular — agora é ligado ao Specular do material (multiplicado pelo `GLOBAL_specular`), em vez de ser descartado. Só vale para `TEXTURE_NORMAL`; `TEXTURE_MAP` não muda. A exportação não muda (verificado byte a byte).
+- **Limitações conhecidas (terceiros):** perdas microscópicas de slivers (4 triângulos no `H145_cockpit`, 3 no `737_lg`), desvio de 1,18 mm numa luz do `737_lights2` numa pose extrema sintética e artefatos de arredondamento em chaves de comparação — documentados, sem mudança de comportamento.
 
 ## Novidades da 0.12.2
 

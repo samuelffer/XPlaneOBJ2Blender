@@ -1681,6 +1681,8 @@ class LightTests(unittest.TestCase):
         self.assertEqual(light.name, "airplane_nav_left_size")
         self.assertEqual(light.position, (-5.39, 0.78, 0.85))
         self.assertEqual(light.params, "0.50 -0.40")
+        # 0.14.1 (Fix A): a plain intensity carries no "cd" suffix.
+        self.assertFalse(light.photometric_cd)
         # World position: X-Plane (x, y, z) -> Blender (x, -z, y).
         self.assertEqual(light.world_position_blender, (-5.39, -0.85, 0.78))
         self.assertEqual(light.node, 0)
@@ -1711,6 +1713,43 @@ class LightTests(unittest.TestCase):
         self.assertEqual(len(parsed.lights), 1)
         self.assertEqual(parsed.lights[0].kind, "named")
         self.assertEqual(parsed.lights[0].name, "airplane_nav_left_size")
+
+    def test_light_param_photometric_cd_suffix_preserved(self):
+        # 0.14.1 (Fix A): XP12 photometric intensities carry a candela
+        # suffix (765000cd).  The suffix is kept VERBATIM in the params
+        # and the record is flagged — 0.14.0 (B1) dropped it here and
+        # the re-export lost the unit.  The P13 patch hook strips the
+        # suffix only for XPlane2Blender's own float() validation at
+        # export time.  Non-numeric tokens (datarefs) and other
+        # suffixes pass through untouched.
+        lines = (
+            "LIGHT_PARAM airplane_landing_bb 0 0 0 0.76 0.65 0.57 1 765000cd "
+            "-0.99 -0.01 0.00 0.96\n"
+            "LIGHT_PARAM airplane_nav_pm 0 0 0 0.02 0.73 0.36 0 750cd "
+            "0.46 0.05 0.88 0.34\n"
+        )
+        with TempObj(self._obj_with_lines(lines)) as path:
+            parsed = parse_xplane_obj(path, collect_animations=True)
+        self.assertEqual(len(parsed.lights), 2)
+        self.assertEqual(parsed.lights[0].params,
+                         "0.76 0.65 0.57 1 765000cd -0.99 -0.01 0.00 0.96")
+        self.assertEqual(parsed.lights[1].params,
+                         "0.02 0.73 0.36 0 750cd 0.46 0.05 0.88 0.34")
+        self.assertTrue(parsed.lights[0].photometric_cd)
+        self.assertTrue(parsed.lights[1].photometric_cd)
+        self.assertTrue(any("photometric 'cd'" in w for w in parsed.warnings))
+        self.assertTrue(any("2 LIGHT_PARAM" in w for w in parsed.warnings))
+
+    def test_light_param_cd_suffix_only_numeric_tokens(self):
+        # A token like "g1000n1" ends in a letter but is not a number
+        # with a cd suffix — it must survive verbatim.  The numeric
+        # "100cd" token keeps its suffix too (0.14.1, Fix A).
+        lines = ("LIGHT_PARAM airplane_generic_pm 0 0 0 1 0 0 0 100cd "
+                 "sim/test/dref\n")
+        with TempObj(self._obj_with_lines(lines)) as path:
+            parsed = parse_xplane_obj(path, collect_animations=True)
+        self.assertEqual(parsed.lights[0].params, "1 0 0 0 100cd sim/test/dref")
+        self.assertTrue(parsed.lights[0].photometric_cd)
 
     def test_light_param_empty_params_skipped_with_warning(self):
         lines = "LIGHT_PARAM airplane_nav_left_size -5.39 0.78 0.85\n"
@@ -2042,6 +2081,40 @@ class AcfTests(unittest.TestCase):
         self.assertTrue(acf.has_panel_3d)
         self.assertTrue(acf.has_panel_2d)
 
+    def test_unreferenced_objs_are_reported(self):
+        # 0.14.1 (FIX-B): *.obj files in the aircraft folder that no
+        # slot references (the F-14's F-14D_hud_image.obj) are listed
+        # in acf.unreferenced so the .acf operator can import them
+        # anyway; referenced files — including ones in subfolders —
+        # are never listed there.
+        acf_text = self._acf([
+            (0, [("_v10_att_file_stl", "body.obj"), ("_obj_flags", "0")]),
+            (1, [("_v10_att_file_stl", "sub/prefill.obj"),
+                 ("_obj_flags", "289")]),
+        ])
+        _, acf_path = self._aircraft(acf_text, {
+            "body.obj": HEADER,
+            "sub/prefill.obj": HEADER,
+            "objects/hud_image.obj": HEADER,
+            "objects/sub/extra.obj": HEADER,
+        })
+        acf = parse_acf(acf_path)
+        self.assertEqual(len(acf.slots), 2)
+        self.assertTrue(acf.slots[1].is_prefill)
+        self.assertEqual(acf.slots[1].flags, 289)
+        self.assertEqual(
+            [os.path.basename(p) for p in acf.unreferenced],
+            ["hud_image.obj", "extra.obj"])
+        self.assertTrue(all(os.path.isabs(p) for p in acf.unreferenced))
+
+    def test_no_unreferenced_when_everything_is_listed(self):
+        acf_text = self._acf([
+            (0, [("_v10_att_file_stl", "only.obj"), ("_obj_flags", "0")]),
+        ])
+        _, acf_path = self._aircraft(acf_text, {"objects/only.obj": HEADER})
+        acf = parse_acf(acf_path)
+        self.assertEqual(acf.unreferenced, [])
+
     def test_real_c172_acf(self):
         path = _real_aircraft_acf()
         if path is None:
@@ -2053,8 +2126,13 @@ class AcfTests(unittest.TestCase):
         self.assertEqual(acf.slots[0].raw_path, "../Cessna_172SP_cockpit.obj")
         self.assertEqual(acf.slots[0].flags, 4109)
         self.assertTrue(acf.slots[0].is_cockpit)
-        self.assertEqual(acf.slots[6].raw_path, "cocke.obj")
-        self.assertTrue(acf.slots[6].resolved_path.endswith("cocke.obj"))
+        # The VM fixture and the stock Windows C172 use different filenames.
+        with open(path, encoding="latin-1") as source:
+            slot6 = next(line.split(None, 2)[2].strip() for line in source
+                         if line.startswith("P _obja/6/_v10_att_file_stl "))
+        self.assertIn(slot6, ("cocke.obj", "cockpit_panel.obj"))
+        self.assertEqual(acf.slots[6].raw_path, slot6)
+        self.assertEqual(os.path.basename(acf.slots[6].resolved_path), slot6)
         self.assertEqual(acf.slots[34].raw_path, "lights.obj")
         self.assertEqual(acf.slots[34].flags, 64)
         wreckage = [s for s in acf.slots if s.is_wreckage]
@@ -2140,7 +2218,10 @@ class Acf081Tests(unittest.TestCase):
         _, acf_path = self._aircraft(acf_text, {"objects/wings.obj": HEADER})
         acf = parse_acf(acf_path)
         self.assertEqual(acf.missing, [])
-        self.assertTrue(acf.slots[0].resolved_path.endswith("wings.obj"))
+        expected = os.path.join(os.path.dirname(acf_path), "objects", "wings.obj")
+        self.assertTrue(os.path.samefile(acf.slots[0].resolved_path, expected))
+        if not os.path.exists(os.path.join(os.path.dirname(expected), "Wings.obj")):
+            self.assertTrue(acf.slots[0].resolved_path.endswith("wings.obj"))
 
     def test_lite_entries_parsed(self):
         extra = (
@@ -2221,6 +2302,59 @@ class Acf081Tests(unittest.TestCase):
         self.assertTrue(wings, "no Wings.obj slot in MD80.acf")
         self.assertIsNotNone(wings[0].resolved_path)
         self.assertEqual(acf.missing, [])
+
+    def test_cg_read(self):
+        # 0.13.0: parse_acf reads the CG (feet, authoring-point frame).
+        text = ("I\n1100 Version\nACF\n\nPROPERTIES_BEGIN\n"
+                "P acf/_cgY -1.500000000\n"
+                "P acf/_cgZ 12.649999619\n"
+                "P _obja/count 0\n"
+                "PROPERTIES_END\n")
+        _, acf_path = self._aircraft(text, {})
+        acf = parse_acf(acf_path)
+        self.assertEqual(acf.cg, (0.0, -1.5, 12.649999619))
+
+    def test_cg_x_is_middle_of_range(self):
+        # X is the middle of _cgX_lft/_cgX_rgt; 0.0 when both are absent.
+        text = ("I\n1100 Version\nACF\n\nPROPERTIES_BEGIN\n"
+                "P acf/_cgY 0.300000012\n"
+                "P acf/_cgZ 3.299999952\n"
+                "P acf/_cgX_lft -1.0\n"
+                "P acf/_cgX_rgt 1.0\n"
+                "P _obja/count 0\n"
+                "PROPERTIES_END\n")
+        _, acf_path = self._aircraft(text, {})
+        acf = parse_acf(acf_path)
+        self.assertEqual(acf.cg, (0.0, 0.300000012, 3.299999952))
+        text2 = ("I\n1100 Version\nACF\n\nPROPERTIES_BEGIN\n"
+                 "P acf/_cgY 0.3\n"
+                 "P acf/_cgZ 3.3\n"
+                 "P acf/_cgX_lft -0.5\n"
+                 "P acf/_cgX_rgt 1.5\n"
+                 "P _obja/count 0\n"
+                 "PROPERTIES_END\n")
+        _, acf_path2 = self._aircraft(text2, {})
+        self.assertEqual(parse_acf(acf_path2).cg, (0.5, 0.3, 3.3))
+
+    def test_cg_absent_is_none(self):
+        # A hand-written .acf with no CG keys at all: cg is None.
+        text = ("I\n1100 Version\nACF\n\nPROPERTIES_BEGIN\n"
+                "P _obja/count 0\n"
+                "PROPERTIES_END\n")
+        _, acf_path = self._aircraft(text, {})
+        self.assertIsNone(parse_acf(acf_path).cg)
+
+    def test_light_param_line_no(self):
+        # 0.13.0: LIGHT_* records carry their 1-based source line, so
+        # the LIGHT_PARAM short-list warning can name the line.
+        text = (HEADER + "POINT_COUNTS\t0\t0\t1\t0\n"
+                "LIGHT_PARAM\tfoo\t0 0 0 1 2 3\n"
+                "LIGHT_NAMED\tbar\t1 2 3\n")
+        with TempObj(text) as path:
+            parsed = parse_xplane_obj(path)
+        self.assertEqual(len(parsed.lights), 2)
+        self.assertEqual(parsed.lights[0].line_no, 5)
+        self.assertEqual(parsed.lights[1].line_no, 6)
 
 
 def _real_acf(filename, aircraft_folder):
@@ -2662,6 +2796,15 @@ def _real_model_path(*rel):
     for path in candidates:
         if os.path.isfile(path):
             return path
+    # Optional native X-Plane 11 installation instead of flattened VM fixtures.
+    aircraft = os.environ.get("XP11_AIRCRAFT")
+    if aircraft and len(rel) == 2:
+        from pathlib import Path
+        folders = {"KingAir-C90B": "KingAir C90B", "Cessna-172SP": "Cessna 172SP",
+                   "Baron-B58": "Baron B58", "SF-50": "Cirrus SF-50"}
+        folder, filename = rel
+        base = Path(aircraft) / folders.get(folder, folder) / "objects"
+        return next((str(p) for p in base.rglob(filename) if p.is_file()), None)
     return None
 
 
@@ -3463,6 +3606,21 @@ class CockpitDevice012Tests(unittest.TestCase):
         # The reset is state: the single batch is emitted after the
         # reset, so its spec is not HUD glass.
         self.assertFalse(parsed.material_specs[0].hud_glass)
+
+    def test_cockpit_hud_state(self):
+        # 0.14.1 (FIX-B): legacy ATTR_cockpit_hud (the F-14's HUD
+        # quad) is parsed into the batch spec instead of landing in
+        # unknown_commands, so the importer can carry it to the
+        # export (P13 patch hook).
+        text = _one_tri_012("ATTR_cockpit_hud\n")
+        with TempObj(text) as path:
+            parsed = parse_xplane_obj(path)
+        self.assertTrue(parsed.material_specs[0].cockpit_hud)
+        self.assertEqual(dict(parsed.unknown_commands), {})
+        text = _one_tri_012("")
+        with TempObj(text) as path:
+            parsed = parse_xplane_obj(path)
+        self.assertFalse(parsed.material_specs[0].cockpit_hud)
 
 
 class LoadCenter012Tests(unittest.TestCase):

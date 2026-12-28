@@ -1,4 +1,4 @@
-"""Place/clear roundtrip check (0.9.0): import a synthetic aircraft via
+"""Place/clear roundtrip check (0.13.0): import a synthetic aircraft via
 its .acf with placement ON (the 0.8.1 default), re-export one OBJ with
 XPlane2Blender, clear the placement with the internal
 ``_clear_acf_placement()`` function (the standalone UI operator was
@@ -8,13 +8,24 @@ animated (rig) OBJ.
 
 Run in Blender 4.1 with -- <XPlane2Blender source directory>
 
-What this proves (correcting the 0.8.0 "double-offset trap" assumption):
+What this proves (0.13.0, correcting the 0.9.0 expectation that
+REGRESSION-0.13 F2 showed to conflict with Fix B):
 - the placed export, the cleared export and the single-file export are
-  all byte-identical: XPlane2Blender 4.5.0 does NOT bake the header
-  Empty's offset into the vertices (its bake matrix is relative to the
-  animated anchor bone, so the header offset cancels), in both static
-  and rig imports.  Placement is therefore display-only and
-  export-invariant;
+  all byte-identical.  Fix B (0.12.1+) emits a static ANIM block for a
+  moved root, so the 0.9.0 claim "placement never changes the export"
+  stopped holding as soon as the patch existed — the placed export
+  carried the slot offset as a static ANIM_trans.  The 0.13.0 fix
+  (REGRESSION-0.13 F2) subtracts the tagged placement offset
+  (``xplane_acf_prt_ref``) from the root transform before deciding
+  whether a static block is due, so a root sitting exactly at its
+  placement emits nothing: placement is display-only again, and
+  baking it can no longer double-apply the offset when the OBJ is
+  re-attached at the same slot (the double-offset trap);
+- a placed root moved FURTHER by the user still exports its residual
+  only: the static ANIM_trans equals the extra move, never the
+  placement + move.  This pins the subtract approach against the
+  skip-the-block fallback (which would emit nothing) and against the
+  pre-0.13.0 behaviour (which emitted placement + move);
 - the per-file root Empty stays at the OBJ datum (DESIGN-0.9 §2.2,
   which moved it to the mesh centroid, was reverted before delivery):
   the placed root sits at placement ⊕ datum, and clearing it restores
@@ -38,6 +49,15 @@ addon.register()
 from xplane_obj_importer.blender_import import import_file, _clear_acf_placement
 
 HEADER = "I\n800\nOBJ\n"
+
+# Extra user move applied to a placed root (Blender metres) in the
+# residual check: deliberately unlike the placement (0, -4.45008,
+# -1.34112), so a static block carrying placement + move cannot be
+# mistaken for the residual.  In X-Plane coords (Bx, Bz, -By) this is
+# (0.5, 0.125, 0.25); placement + move would be (0.5, -1.21612, 4.70008).
+RESIDUAL_MOVE = (0.5, -0.25, 0.125)
+RESIDUAL_XP = (0.5, 0.125, 0.25)
+FULL_XP = (0.5, -1.21612, 4.70008)
 
 
 def quad_source(animated=False):
@@ -71,6 +91,20 @@ def clear_scene():
         bpy.data.collections.remove(c)
 
 
+def static_translations(output):
+    """First triples of every ANIM_trans line in the export."""
+    found = []
+    for line in output.splitlines():
+        parts = line.split()
+        if parts and parts[0] == "ANIM_trans" and len(parts) >= 7:
+            found.append(tuple(float(v) for v in parts[1:4]))
+    return found
+
+
+def close(a, b, tol=1e-4):
+    return all(abs(x - y) <= tol for x, y in zip(a, b))
+
+
 tmp = tempfile.mkdtemp(prefix="xp_place_clear_")
 for case, animated in (("static", False), ("rig", True)):
     base = os.path.join(tmp, f"synth_pc_{case}")
@@ -101,10 +135,13 @@ for case, animated in (("static", False), ("rig", True)):
     single_output = export_root(single.object)
 
     # 0.8.1 default: placement ON (no place_by_acf_offsets kwarg passed).
+    # 0.14.2: the operator never had an export_compatibility property
+    # (only import_file() has it, default True — which is what the
+    # operator's execute() passes through, so nothing is lost here);
+    # passing it to bpy.ops raised TypeError: keyword unrecognized.
     clear_scene()
     result = bpy.ops.import_scene.xplane_acf(
-        filepath=acf_path, automatic_identification=True,
-        export_compatibility=True)
+        filepath=acf_path, automatic_identification=True)
     assert result == {"FINISHED"}, result
     root = next(o for o in bpy.data.objects if o.name == "b")
     assert list(root["xplane_acf_prt_ref"]) == [0.0, -4.4, 14.6, 0.0, 0.0, 0.0]
@@ -128,10 +165,35 @@ for case, animated in (("static", False), ("rig", True)):
     assert _clear_acf_placement(root) is False
     cleared_output = export_root(root)
 
-    # 0.8.1 correction: placement does NOT change the export (the offset
-    # cancels in XPlane2Blender's bake matrix), so all three agree.
+    # 0.13.0 (REGRESSION-0.13 F2): the patch subtracts the tagged
+    # placement offset before deciding on a static block, so placement
+    # does NOT change the export — all three agree, byte-identical.
+    # (Pre-0.13.0 this failed: the placed export carried the slot
+    # offset as a static ANIM_trans.)
     assert placed_output == cleared_output, f"{case}: placement changed the export"
     assert cleared_output == single_output, f"{case}: cleared export differs from single-file export"
     print(f"PLACE_CLEAR_EXPORT_IDENTICAL [{case}]")
+
+    # 0.13.0 residual check: a placed root moved further by the user
+    # exports its residual move only — never placement + move (the
+    # pre-0.13.0 behaviour) and never nothing (the skip fallback).
+    clear_scene()
+    result = bpy.ops.import_scene.xplane_acf(
+        filepath=acf_path, automatic_identification=True)
+    assert result == {"FINISHED"}, result
+    root = next(o for o in bpy.data.objects if o.name == "b")
+    assert list(root["xplane_acf_prt_ref"]) == [0.0, -4.4, 14.6, 0.0, 0.0, 0.0]
+    root.location = tuple(a + b for a, b in zip(root.location, RESIDUAL_MOVE))
+    moved_output = export_root(root)
+    trans = static_translations(moved_output)
+    # Exactly one static ANIM_trans equals the residual move, and none
+    # equals placement + move (the pre-0.13.0 behaviour).  The rig case
+    # may carry the animated bone's own pivot static as well, so the
+    # count is pinned by matching, not by total.
+    residual_hits = [t for t in trans if close(t, RESIDUAL_XP)]
+    full_hits = [t for t in trans if close(t, FULL_XP, tol=1e-3)]
+    assert len(residual_hits) == 1, (case, trans, RESIDUAL_XP)
+    assert not full_hits, (case, trans, FULL_XP)
+    print(f"PLACE_CLEAR_RESIDUAL [{case}] static ANIM_trans == residual {residual_hits[0]}")
 
 print("PASS")

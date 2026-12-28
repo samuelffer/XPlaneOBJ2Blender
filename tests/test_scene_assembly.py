@@ -110,7 +110,7 @@ assert os.path.isfile(C172_ACF), f"C172 .acf not found: {C172_ACF}"
 clear_scene()
 result = bpy.ops.import_scene.xplane_acf(
     filepath=C172_ACF, automatic_identification=True,
-    export_compatibility=False, place_by_acf_offsets=True)
+    place_by_acf_offsets=True)
 assert result == {"FINISHED"}, result
 coll = bpy.data.collections["gear.obj"]
 roots = [o for o in coll.objects if o.get("xplane_animation_import")]

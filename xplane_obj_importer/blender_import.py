@@ -1,4 +1,4 @@
-"""Blender side of the X-Plane OBJ8 importer (Blender 4.1+)."""
+"""Blender side of the X-Plane OBJ8 importer (Blender 3.6-4.5)."""
 
 from __future__ import annotations
 
@@ -16,12 +16,14 @@ import bpy
 from bpy.props import BoolProperty, FloatProperty, StringProperty
 from bpy_extras.io_utils import ImportHelper
 from bpy.types import Operator
-from mathutils import Matrix, Quaternion, Vector
+from mathutils import Euler, Matrix, Quaternion, Vector
 
 try:
     import numpy as _np
-except Exception:  # numpy is bundled with Blender 4.1; plain CPython may lack it
+except Exception:  # numpy is bundled with Blender; plain CPython may lack it
     _np = None
+
+from . import compat
 
 # 0.8.1: numpy fast paths (mesh weld, split normals) use this threshold;
 # below it the pure-Python path is cheaper.  Tests patch it to force
@@ -37,6 +39,7 @@ from .parser import (
     ACF_FLAG_PREFILL,
     ACF_FLAG_WRECKAGE,
     IDENTITY,
+    AcfSlot,
     MaterialSpec,
     ParsedObj,
     XPlaneObjError,
@@ -47,11 +50,13 @@ from .parser import (
     hidden_triangle_warning,
     mat_inverse_rigid,
     mat_mul,
+    mat_rotation,
     mat_to_blender,
     normalize_texture_path,
     parse_acf,
     parse_xplane_obj,
     should_retry_hidden,
+    strip_photometric_suffixes,
     xp_to_blender_vec,
 )
 
@@ -169,7 +174,7 @@ def _configure_blending(mat, mode: str, cutoff: float = 0.5):
     keeps blended transparency; alpha-tested and alpha-hashed modes write depth.
     Blender 4.2+ (EEVEE Next) uses ``surface_render_method`` instead.
     """
-    is_blender_42 = bpy.app.version >= (4, 2, 0)
+    is_blender_42 = compat.IS_42_PLUS
     if is_blender_42 and hasattr(mat, "surface_render_method"):
         try:
             mat.surface_render_method = "BLENDED" if mode == "glass" else "DITHERED"
@@ -296,19 +301,21 @@ def _make_material(spec: MaterialSpec, object_name: str, resolver: TextureResolv
             if base_img is not None:
                 tex = _srgb_image_node(nodes, base_img, "X-Plane Albedo", (-760, 320))
                 if any(abs(c - 1.0) > 1e-4 for c in diffuse):
-                    mix = nodes.new("ShaderNodeMixRGB")
-                    mix.blend_type = "MULTIPLY"
+                    # ShaderNodeMixRGB is deprecated since 4.0; ShaderNodeMix
+                    # (RGBA) is the same multiply node — see compat.new_mix_rgb
+                    # for why the sockets are looked up by identifier.
+                    mix, mix_factor, mix_a, mix_b, mix_result = compat.new_mix_rgb(nodes)
                     mix.label = "ATTR_diffuse"
                     mix.location = (-420, 320)
-                    mix.inputs[0].default_value = 1.0
-                    mix.inputs[2].default_value = (diffuse[0], diffuse[1], diffuse[2], 1.0)
-                    links.new(tex.outputs["Color"], mix.inputs[1])
-                    links.new(mix.outputs[0], base_color_in)
+                    mix_factor.default_value = 1.0
+                    mix_b.default_value = (diffuse[0], diffuse[1], diffuse[2], 1.0)
+                    links.new(tex.outputs["Color"], mix_a)
+                    links.new(mix_result, base_color_in)
                 else:
                     links.new(tex.outputs["Color"], base_color_in)
                 has_alpha_image = True
                 if alpha_in is not None:
-                    if spec.blend_mode == "no_blend" and bpy.app.version >= (4, 2, 0):
+                    if spec.blend_mode == "no_blend" and compat.IS_42_PLUS:
                         gt = nodes.new("ShaderNodeMath")
                         gt.operation = "GREATER_THAN"
                         gt.inputs[1].default_value = spec.alpha_cutoff
@@ -356,19 +363,158 @@ def _make_material(spec: MaterialSpec, object_name: str, resolver: TextureResolv
                     emission_strength_in.default_value = 1.0
 
         # Normal map (X-Plane tangent space matches Blender's OpenGL +Y).
-        # 0.12.0 (C4): a TEXTURE_MAP normal feeds the same preview node
-        # when there is no TEXTURE_NORMAL.
-        normal_img = load_image(
-            spec.normal_texture
-            or getattr(spec, "map_normal_texture", None),
-            non_color=True)
-        if normal_img is not None and normal_in is not None:
-            ntex = _srgb_image_node(nodes, normal_img, "X-Plane Normal / Specular", (-760, -760))
+        # 0.14.0 (DESIGN-nml.md): an X-Plane "normal map" is the whole
+        # material packed into one texture, and the decode depends on the
+        # mode.  Preview only: XPlane2Blender exports from its own layer
+        # properties, never from this node tree (DESIGN-nml.md §6).
+        #
+        #   Mode A — plain TEXTURE_NORMAL (legacy): RGB is the complete
+        #     normal vector, alpha is specular strength (0.13.0 wiring
+        #     kept verbatim).
+        #   Mode B — TEXTURE_NORMAL + NORMAL_METALNESS: R,G are the
+        #     normal (Z rebuilt as 1.0), B is metalness, alpha is gloss.
+        #   Mode C — TEXTURE_MAP normal (+ material_gloss / gloss):
+        #     same Z rebuild; the split files carry metal/gloss.
+        #   In modes B/C there is NO alpha -> Specular link: alpha is
+        #     gloss there, not specular strength.
+        def _z_rebuild(image_node):
+            """R,G -> Combine (Blue = 1.0) -> Normal Map -> BSDF Normal.
+
+            Returns (split, combine).  The Normal Map node renormalises,
+            so Z = 1.0 is the standard tangent-space reconstruction
+            (cpuwolf xpmesh.py:519-531).
+            """
+            split = nodes.new("ShaderNodeSeparateColor")
+            split.mode = "RGB"
+            split.label = "XP normal split"
+            split.location = (-560, -760)
+            combine = nodes.new("ShaderNodeCombineColor")
+            combine.mode = "RGB"
+            combine.label = "XP normal Z=1"
+            combine.location = (-380, -760)
+            combine.inputs["Blue"].default_value = 1.0
+            links.new(image_node.outputs["Color"], split.inputs["Color"])
+            links.new(split.outputs["Red"], combine.inputs["Red"])
+            links.new(split.outputs["Green"], combine.inputs["Green"])
             nmap = nodes.new("ShaderNodeNormalMap")
-            nmap.location = (-420, -760)
+            nmap.location = (-200, -760)
             nmap.inputs["Strength"].default_value = 1.0
-            links.new(ntex.outputs["Color"], nmap.inputs["Color"])
+            links.new(combine.outputs["Color"], nmap.inputs["Color"])
             links.new(nmap.outputs["Normal"], normal_in)
+            return split, combine
+
+        def _gloss_to_roughness(gloss_output, location):
+            """1 - gloss -> BSDF Roughness (a linked socket ignores the
+            uniform 1 - shiny default written above)."""
+            gloss = nodes.new("ShaderNodeMath")
+            gloss.operation = "SUBTRACT"
+            gloss.label = "XP gloss -> roughness"
+            gloss.location = location
+            gloss.inputs[0].default_value = 1.0
+            links.new(gloss_output, gloss.inputs[1])
+            links.new(gloss.outputs[0], roughness_in)
+            return gloss
+
+        map_normal_tex = getattr(spec, "map_normal_texture", None)
+        if map_normal_tex:
+            # Mode C — TEXTURE_MAP wins over TEXTURE_NORMAL (existing
+            # behaviour, 0.12.0 C4).
+            normal_img = load_image(map_normal_tex, non_color=True)
+            if normal_img is not None and normal_in is not None:
+                mtex = _srgb_image_node(nodes, normal_img,
+                                        "X-Plane Normal (R,G)", (-760, -760))
+                _z_rebuild(mtex)
+                material_gloss_tex = getattr(
+                    spec, "material_gloss_texture", None)
+                gloss_tex = getattr(spec, "gloss_texture", None)
+                if material_gloss_tex:
+                    # C1 — material_gloss file: R is metalness, G is gloss.
+                    gimg = load_image(material_gloss_tex, non_color=True)
+                    if gimg is not None:
+                        gtex = _srgb_image_node(
+                            nodes, gimg,
+                            "X-Plane Material (R metal, G gloss)",
+                            (-760, -1000))
+                        gsplit = nodes.new("ShaderNodeSeparateColor")
+                        gsplit.mode = "RGB"
+                        gsplit.label = "XP material split"
+                        gsplit.location = (-560, -1000)
+                        links.new(gtex.outputs["Color"], gsplit.inputs["Color"])
+                        if metallic_in is not None:
+                            links.new(gsplit.outputs["Red"], metallic_in)
+                        if roughness_in is not None:
+                            _gloss_to_roughness(gsplit.outputs["Green"],
+                                                (-380, -1000))
+                elif gloss_tex:
+                    # C2 — gloss file only: R is gloss, no metal channel.
+                    gimg = load_image(gloss_tex, non_color=True)
+                    if gimg is not None:
+                        gtex = _srgb_image_node(
+                            nodes, gimg, "X-Plane Gloss", (-760, -1000))
+                        gsplit = nodes.new("ShaderNodeSeparateColor")
+                        gsplit.mode = "RGB"
+                        gsplit.label = "XP gloss split"
+                        gsplit.location = (-560, -1000)
+                        links.new(gtex.outputs["Color"], gsplit.inputs["Color"])
+                        if roughness_in is not None:
+                            _gloss_to_roughness(gsplit.outputs["Red"],
+                                                (-380, -1000))
+                # C0 — normal file only: nothing else to wire; Metallic
+                # stays 0.0 and Roughness keeps the uniform default.
+        elif spec.normal_texture and getattr(spec, "metalness", False):
+            # Mode B — TEXTURE_NORMAL + NORMAL_METALNESS.
+            normal_img = load_image(spec.normal_texture, non_color=True)
+            if normal_img is not None and normal_in is not None:
+                ntex = _srgb_image_node(nodes, normal_img,
+                                        "X-Plane Normal / Specular",
+                                        (-760, -760))
+                split, _combine = _z_rebuild(ntex)
+                if metallic_in is not None:
+                    links.new(split.outputs["Blue"], metallic_in)
+                # 0.14.0 (DESIGN-nml.md §5.5.1, mitigation (b)): the
+                # gloss link needs a real alpha channel.  A 24-bit RGB
+                # _NML reports Alpha = 1.0, which would read as
+                # roughness 0.0 (mirror-glossy) — the wrong fallback
+                # for a missing gloss channel — so an image with
+                # depth 24 (no alpha) keeps the uniform 1 - shiny
+                # roughness default instead.  (cpuwolf links Alpha
+                # unconditionally; real Laminar _NML files are RGBA.)
+                if (roughness_in is not None
+                        and getattr(normal_img, "depth", 0) >= 32):
+                    _gloss_to_roughness(ntex.outputs["Alpha"], (-420, -560))
+                # No alpha -> Specular link in this mode: alpha is gloss,
+                # not specular strength.  specular_in keeps the
+                # spec_level default written above.
+        elif spec.normal_texture:
+            # Mode A — plain TEXTURE_NORMAL, 0.13.0 wiring verbatim.
+            normal_img = load_image(spec.normal_texture, non_color=True)
+            if normal_img is not None and normal_in is not None:
+                ntex = _srgb_image_node(nodes, normal_img, "X-Plane Normal / Specular", (-760, -760))
+                nmap = nodes.new("ShaderNodeNormalMap")
+                nmap.location = (-420, -760)
+                nmap.inputs["Strength"].default_value = 1.0
+                links.new(ntex.outputs["Color"], nmap.inputs["Color"])
+                links.new(nmap.outputs["Normal"], normal_in)
+                if specular_in is not None:
+                    # 0.13.0: the TEXTURE_NORMAL alpha channel is the specular
+                    # map (OBJ8 spec: "The normal map contains specular
+                    # strength in the alpha channel", modulated by
+                    # GLOBAL_specular / ATTR_shiny_rat, which defaults to
+                    # 0.0).  Wire alpha x master level into the BSDF
+                    # Specular IOR Level.  Preview only: XPlane2Blender
+                    # exports ATTR_shiny_rat from mat.specular_intensity,
+                    # never from the node tree, so the export is unchanged.
+                    # Images without an alpha channel report alpha 1.0, so
+                    # the wiring is a no-op for them.  TEXTURE_MAP normal
+                    # is excluded: its channels are Normal X / Normal Y
+                    # per the spec, with no specular meaning for alpha.
+                    mult = nodes.new("ShaderNodeMath")
+                    mult.operation = "MULTIPLY"
+                    mult.label = "NML alpha x specular"
+                    mult.location = (-420, -560)
+                    mult.inputs[1].default_value = spec_level
+                    links.new(ntex.outputs["Alpha"], mult.inputs[0])
+                    links.new(mult.outputs[0], specular_in)
 
     _configure_blending(mat, spec.blend_mode, spec.alpha_cutoff)
     return mat
@@ -645,8 +791,8 @@ def _build_blender_mesh_data(parsed: ParsedObj, tri_indices: Optional[Sequence[i
 
 # Blender collection colour tags (display-only, cannot reach an export).
 COLLECTION_TAG_COCKPIT = "COLOR_04"   # green
-COLLECTION_TAG_WRECKAGE = "COLOR_02"  # orange
 COLLECTION_TAG_PREFILL = "COLOR_03"   # yellow
+COLLECTION_TAG_VR = "COLOR_05"        # blue (0.13.0 vrconfig)
 
 
 def _new_collection(name: str, parent: bpy.types.Collection) -> bpy.types.Collection:
@@ -674,32 +820,6 @@ def _set_collection_tag(collection: bpy.types.Collection, tag: str) -> None:
         pass
 
 
-def _exclude_collection_from_view_layer(view_layer, collection) -> bool:
-    """Exclude ``collection`` from ``view_layer`` (wreckage / prefill).
-
-    Excluded objects leave the depsgraph entirely, so the untextured
-    prefill mask does not sit in front of the cockpit in the viewport.
-    The price is that XPlane2Blender skips view-layer-excluded
-    collections on export — the import report says so, and the user
-    re-enables the collection to export them.
-    """
-    def walk(layer_collection):
-        if layer_collection.collection == collection:
-            try:
-                layer_collection.exclude = True
-            except Exception:
-                return False
-            return True
-        for child in layer_collection.children:
-            if walk(child):
-                return True
-        return False
-    try:
-        return walk(view_layer.layer_collection)
-    except Exception:
-        return False
-
-
 def _apply_acf_placement(header_obj, slot) -> bool:
     """Apply one .acf slot's offset to the per-OBJ header Empty, once.
 
@@ -721,6 +841,34 @@ def _apply_acf_placement(header_obj, slot) -> bool:
     header_obj["xplane_acf_prt_ref"] = [
         float(v) for v in (*slot.offset, *slot.rotation)]
     return True
+
+
+def _set_wireframe_display(root_obj) -> int:
+    """Show ``root_obj`` and its mesh descendants as wireframe (0.14.1).
+
+    Prefill masks must stay in the view layer — excluding the
+    collection drops them from the export (FIX-B) — but a solid
+    untextured mask sits in front of the cockpit in the viewport.
+    Wireframe display is viewport-only (it never reaches the
+    export), so the cockpit stays visible while the prefill still
+    roundtrips.  Returns the number of mesh objects changed.
+    """
+    changed = 0
+    stack = [root_obj]
+    seen = set()
+    while stack:
+        obj = stack.pop()
+        if obj is None or id(obj) in seen:
+            continue
+        seen.add(id(obj))
+        try:
+            if obj.type == "MESH":
+                obj.display_type = "WIRE"
+                changed += 1
+            stack.extend(list(obj.children))
+        except Exception:
+            continue
+    return changed
 
 
 def _clear_acf_placement(header_obj) -> bool:
@@ -801,21 +949,11 @@ def _create_action(obj, action_name: str, channels) -> bpy.types.Action:
     """Create an Action with LINEAR F-curves.
 
     ``channels`` is a list of ``(data_path, index, [(frame, value), ...])``.
-    Writing the F-curves directly avoids relying on operator context and works
-    in both Blender 4.1 and newer Action APIs.
+    Writing the F-curves directly avoids relying on operator context.
+    The version handling (slotted Actions on 4.4+) lives in
+    ``compat.new_action``; this stays as the single call site.
     """
-    action = bpy.data.actions.new(action_name)
-    if obj.animation_data is None:
-        obj.animation_data_create()
-    obj.animation_data.action = action
-    for data_path, index, points in channels:
-        fcurve = action.fcurves.new(data_path=data_path, index=index, action_group=obj.name)
-        fcurve.keyframe_points.add(len(points))
-        for keyframe_point, (frame, value) in zip(fcurve.keyframe_points, points):
-            keyframe_point.co = (float(frame), float(value))
-            keyframe_point.interpolation = "LINEAR"
-        fcurve.update()
-    return action
+    return compat.new_action(obj, action_name, channels)
 
 
 def _preview_frame_table(nodes):
@@ -950,6 +1088,56 @@ def _xp2b_available() -> bool:
     )
 
 
+def _xp2b_version_str():
+    """Detected XPlane2Blender version as "4.4.0", or None.
+
+    0.14.0: the version is reported only, never a gate (the patch
+    guard is structural, DESIGN-0.12.2).
+    """
+    try:
+        import io_xplane2blender as xp
+        version = xp.bl_info.get("version", (0, 0, 0))
+        return ".".join(str(v) for v in version)
+    except Exception:
+        return None
+
+
+def _export_compat_notice():
+    """(level, text) notice about XP2B export compatibility, for the report.
+
+    0.14.0: export compatibility is always attempted when
+    XPlane2Blender is detected — there is no longer a user-facing
+    option.  The notice says what happened on THIS import.  The
+    patch attempt is cheap: ensure_patched() returns immediately
+    when the patch is already active in this Blender session.
+
+    The absent case deliberately does NOT quote patch_state(): the
+    patch module can report "applied" while XPlane2Blender is merely
+    installed but not enabled (it patches the importable-but-
+    unregistered classes — probed 2026-12-26), so the state would
+    misstate the reason.  The reason there is the measured fact
+    itself: XPlane2Blender is not registered.  patch_state() is
+    quoted only in the patch-refused case, where it genuinely
+    carries the reason.
+    """
+    state = _ensure_xp2b_patch()
+    if _xp2b_available():
+        version = _xp2b_version_str()
+        who = f"XPlane2Blender {version}" if version else "XPlane2Blender"
+        if state.startswith("applied"):
+            return ("INFO",
+                    f"{who} detected; export compatibility active")
+        return ("WARNING",
+                f"{who} detected, but the export compatibility patch "
+                f"could not apply ({state}); import proceeded with "
+                "export compatibility configured, but without the "
+                "XP2B patch — LINES / LOAD_CENTER / RAIN_friction / "
+                "THERMAL_source will not export")
+    return ("WARNING",
+            "XPlane2Blender is not installed/enabled; import "
+            "proceeded without export compatibility")
+
+
 def _xp2b_ready(obj) -> bool:
     xplane = getattr(obj, "xplane", None)
     if xplane is None:
@@ -1077,6 +1265,71 @@ def _layer_texture_set(specs: Sequence[MaterialSpec]):
     return textures, mixed
 
 
+# 0.14.0 (DESIGN-invisible.md): viewport look for no-draw /
+# camera-collision materials — green 50% alpha for no-draw, red 10%
+# for camera collision (camera wins when a batch carries both),
+# roughness 0.3.  Same values as cpuwolf's STATE_LOOK.
+_INVISIBLE_LOOK = {"no_draw": ((0.0, 1.0, 0.0), 0.5),
+                   "camera": ((1.0, 0.0, 0.0), 0.1)}
+_INVISIBLE_ROUGHNESS = 0.3
+
+
+def _paint_invisible_material(mat, spec: MaterialSpec) -> bool:
+    """Paint a no-draw / camera-collision material for the viewport (0.14.0).
+
+    DESIGN-invisible.md (verdict SAFE): the paint mutates ONLY
+    viewport-only fields of the material the importer already
+    creates — the Principled BSDF's Base Color / Alpha / Roughness
+    sockets (cutting any texture link into them first, so a texture
+    cannot win over the paint; the image node stays, unlinked),
+    ``blend_method`` BLEND and ``diffuse_color`` (the Solid-mode
+    colour).  It never touches any ``mat.xplane.*`` property, never
+    adds a texture, never hides the mesh, and never paints a drawn
+    material.  The gate is the finished draw/solid_camera pair on
+    the spec — the same pair ``_configure_material_for_xp2b`` just
+    wrote to ``mat.xplane`` — with camera collision winning over
+    no-draw.  Returns True when the material was painted.
+    """
+    if getattr(spec, "solid_camera", False):
+        colour, alpha = _INVISIBLE_LOOK["camera"]
+    elif getattr(spec, "draw_disabled", False):
+        colour, alpha = _INVISIBLE_LOOK["no_draw"]
+    else:
+        return False
+    try:
+        bsdf = next((n for n in mat.node_tree.nodes
+                     if n.bl_idname == "ShaderNodeBsdfPrincipled"), None)
+    except Exception:
+        return False
+    if bsdf is None:
+        return False
+    try:
+        # Cut the links into Base Color / Alpha first: a linked
+        # texture wins over the socket value, so setting the sockets
+        # alone would leave the object looking exactly as it did.
+        # Blender hands out fresh Python wrappers per access, so the
+        # node is compared with == (and the socket by name).
+        for link in list(mat.node_tree.links):
+            if (link.to_node == bsdf
+                    and link.to_socket.name in ("Base Color", "Alpha")):
+                mat.node_tree.links.remove(link)
+        bsdf.inputs["Base Color"].default_value = (
+            colour[0], colour[1], colour[2], 1.0)
+        bsdf.inputs["Alpha"].default_value = alpha
+        bsdf.inputs["Roughness"].default_value = _INVISIBLE_ROUGHNESS
+        try:
+            mat.blend_method = "BLEND"
+        except Exception:
+            pass
+        try:
+            mat.diffuse_color = (colour[0], colour[1], colour[2], alpha)
+        except Exception:
+            pass
+    except Exception:
+        return False
+    return True
+
+
 def _configure_material_for_xp2b(mat, spec: MaterialSpec) -> bool:
     """Mirror MaterialSpec on XPlane2Blender's ``mat.xplane`` properties."""
     xplane = getattr(mat, "xplane", None)
@@ -1122,8 +1375,24 @@ def _configure_material_for_xp2b(mat, spec: MaterialSpec) -> bool:
     except Exception:
         return False
     try:
-        shiny = float(spec.shiny) if spec.shiny > 0.0 else float(spec.specular)
+        # 0.14.2: the effective specular level per the OBJ spec —
+        # ATTR_shiny_rat when explicitly set for the batch (even 0:
+        # a matte batch under a nonzero GLOBAL_specular), else the
+        # file-global GLOBAL_specular.  Before, an explicit
+        # ATTR_shiny_rat 0 folded to the global value and the batch
+        # came back shiny (measured S7: GLOBAL_specular 1 +
+        # ATTR_shiny_rat 0 exported as ATTR_shiny_rat 1).
+        if getattr(spec, "shiny_set", False):
+            shiny = float(spec.shiny)
+        else:
+            shiny = float(spec.specular)
         mat.specular_intensity = max(0.0, min(1.0, shiny))
+        # 0.14.2 (hook P14): mark the material so the export hook
+        # restores this level for the material classes XPlane2Blender
+        # never writes ATTR_shiny_rat for (cockpit, metalness).
+        # Set atomically with the value: a material without the
+        # marker keeps stock XP2B behaviour exactly.
+        mat["xplane_obj_importer_specular"] = True
     except Exception:
         pass
     # 0.12.0 (C5): ATTR_cockpit_device — 0.11.0 only counted the params,
@@ -1148,7 +1417,19 @@ def _configure_material_for_xp2b(mat, spec: MaterialSpec) -> bool:
                     setattr(xplane, f"device_bus_{i}",
                             bool(bus & (1 << i)))
             if hasattr(xplane, "device_lighting_channel"):
+                # 0.14.0 (C3): XPlane2Blender's device_lighting_channel
+                # IntProperty has min=0, so a file value of -1 ("no
+                # rheostat", e.g. sf50/G1000_screens.obj PFD1/MFD)
+                # clamps to 0 on assignment and the re-export loses
+                # it.  The true channel is kept on the material as a
+                # custom property; the P10 patch hook restores it into
+                # the ATTR_cockpit_device line at export time.
                 xplane.device_lighting_channel = int(channel)
+                if int(channel) < 0:
+                    try:
+                        mat["xplane_device_lighting_channel"] = int(channel)
+                    except Exception:
+                        pass
             if hasattr(xplane, "device_auto_adjust"):
                 xplane.device_auto_adjust = bool(auto_adjust)
             if luminance is not None:
@@ -1168,6 +1449,17 @@ def _configure_material_for_xp2b(mat, spec: MaterialSpec) -> bool:
             region = spec.cockpit_region
             xplane.cockpit_region = (
                 str(int(region) + 1) if region is not None else "0")
+    except Exception:
+        pass
+    # 0.14.1 (FIX-B): ATTR_cockpit_hud — stock XPlane2Blender
+    # declares the attribute but never sets it, so a file carrying
+    # it (the F-14's legacy HUD quad) loses it on re-export.  Keep
+    # the flag on the material as a custom property; the P13 patch
+    # hook restores it into the collected cockpit attributes at
+    # export time.  Materials without it are untouched.
+    try:
+        if getattr(spec, "cockpit_hud", False):
+            mat["xplane_cockpit_hud"] = True
     except Exception:
         pass
     # 0.12.0 (C3): trailing luminance on ATTR_cockpit / _region /
@@ -1784,6 +2076,11 @@ def _configure_export_compatibility(root_obj, base_name: str, parsed: ParsedObj,
     for spec, mat in zip(parsed.material_specs, materials):
         if not _configure_material_for_xp2b(mat, spec):
             applied = False
+        # 0.14.0 (DESIGN-invisible.md): paint no-draw /
+        # camera-collision materials for the viewport — viewport-only
+        # fields, never the xplane.* switches, never hidden, never a
+        # drawn material.
+        _paint_invisible_material(mat, spec)
     return True, applied
 
 
@@ -2298,6 +2595,16 @@ def _apply_manipulator(obj, manip, nodes, rig_info, node_xform, carrier, warning
         mp.tooltip = _manip_tooltip(params, 6)
     elif manip.type == "noop":
         mp.type = "noop"
+        # 0.14.0 (C6): XPlane2Blender writes ATTR_manip_noop with no
+        # parameters (value=()), dropping the file's cursor ("none" in
+        # the SF50 cockpit).  Keep it on the object; the P12 patch hook
+        # writes it back at export.  A bare source noop stores nothing
+        # and re-exports bare.
+        if manip.params:
+            try:
+                obj["xplane_manip_noop_cursor"] = str(manip.params[0])
+            except Exception:
+                pass
     else:
         # Typed in the parser but with no branch above: never drop it.
         return _apply_manipulator_verbatim(obj, manip, warnings)
@@ -2446,6 +2753,106 @@ def _matrix4_from_xform12(values):
     ))
 
 
+def _node_stack_rotation_blender(parsed, node_index):
+    """Rest-pose world rotation of an anim-tree node, in Blender space.
+
+    0.14.0 (GEAR/EMITTER/MAGNET): the rotation part of the parser's
+    node-tree world matrix at rest, converted XP -> Blender.  The node
+    tree is the file's own frame stack: the orientation X-Plane reads
+    for ATTR_landing_gear / MAGNET / EMITTER lines is this stack
+    rotation composed with the line's (phi, theta, psi) angles (OBJ8
+    spec: "All further geometry commands are affected by the animation
+    commands between this ANIM_begin and the command").  The local
+    matrices follow the parser's own conventions (static nodes carry
+    their static matrix, keyed_rot nodes their rest angle,
+    keyed_trans/root/visibility nodes no rotation); the product is
+    validated exact against the parser's world positions for gears
+    and emitters.
+    """
+    nodes = parsed.anim_nodes
+    chain = []
+    idx = node_index
+    while idx is not None and 0 <= idx < len(nodes):
+        chain.append(idx)
+        idx = nodes[idx].parent
+    m = IDENTITY
+    for idx in reversed(chain):
+        node = nodes[idx]
+        if node.kind == "static":
+            local = (node.static_matrix
+                     if node.static_matrix is not None else IDENTITY)
+        elif node.kind == "keyed_rot":
+            local = mat_rotation(node.axis, node.rest_scalar)
+        else:
+            local = IDENTITY
+        m = mat_mul(m, local)
+    return _matrix_from_rows(mat_to_blender(m)).to_3x3()
+
+
+def _attached_rotation_correction(parsed, node_index, parent_matrix,
+                                  root_rest_matrix):
+    """Rotation to compose into an attached record's local euler.
+
+    0.14.0 (GEAR/EMITTER/MAGNET): XPlane2Blender writes an attached
+    record (wheel / magnet / emitter) from the bake matrix relative
+    to its anchor bone, and backs the bone's own static rotation out
+    of the anchor's post-animation matrix — but only when the bone
+    carries that rotation (xplane_bone.py: getPostAnimationMatrix
+    backs out the rotation only for bones NOT dataref-animated for
+    rotation).  A keyed_rot carrier does NOT carry the statics folded
+    into its axis (the rig folds them into the bone's AXIS instead),
+    so without a correction the re-exported line loses them and
+    X-Plane reads the record rotated by the folded statics: ~90 deg
+    for the A330/SF-50 nose-gear wheels, ~180 deg about X for the
+    737 particle emitters.  The correction is the rotation from the
+    carrier bone's frame to the file-stack frame at the record's
+    node, C = R_bone^-1 @ R_root @ R_stack; composing it into the
+    Empty's local rotation makes the Empty's world rotation equal
+    the file-stack reading, which is what XP2B's bake then writes.
+    It is the identity for keyed_trans/visibility carriers (the bone
+    carries the whole static transform) and for records parented to
+    the root with an identity stack, so the common case keeps the
+    exact raw angles.  Returns None when the correction is the
+    identity (within 1e-9).
+    """
+    r_stack = _node_stack_rotation_blender(parsed, node_index)
+    r_bone = parent_matrix.to_3x3()
+    r_root = (root_rest_matrix.to_3x3()
+              if root_rest_matrix is not None else Matrix.Identity(3))
+    corr = r_bone.inverted() @ r_root @ r_stack
+    if max(abs(corr[i][j] - (1.0 if i == j else 0.0))
+           for i in range(3) for j in range(3)) < 1e-9:
+        return None
+    return corr
+
+
+def _magnet_verbatim_direction(parsed, magnet):
+    """(phi, theta, psi) for a verbatim-carried MAGNET line (0.14.2).
+
+    The verbatim line is written on the file root, outside any ANIM
+    block, so X-Plane reads its angles in the file frame: the
+    node-stack rotation at the line's node composed with the line's
+    own (phi, theta, psi).  That is the same world orientation the
+    native path gives the magnet Empty (see
+    :func:`_attached_rotation_correction`) — only the frame differs:
+    the verbatim line has no carrier bone, so no bone/root correction
+    applies, just the stack itself.  Without this the line lost the
+    statics folded into a keyed_rot carrier and re-exported ~90 deg
+    off (magnet_verbatim.obj).  When the stack is the identity the
+    raw angles come back untouched, so the common case keeps the
+    exact raw numbers.
+    """
+    phi, theta, psi = magnet.direction
+    r_stack = _node_stack_rotation_blender(parsed, magnet.node)
+    if max(abs(r_stack[i][j] - (1.0 if i == j else 0.0))
+           for i in range(3) for j in range(3)) < 1e-9:
+        return phi, theta, psi
+    raw = Euler((math.radians(theta), math.radians(psi),
+                 math.radians(-phi)), "XYZ").to_matrix()
+    ex, ey, ez = (r_stack @ raw).to_euler("XYZ")
+    return -math.degrees(ez), math.degrees(ex), math.degrees(ey)
+
+
 def _build_light_objects(parsed, node_objects, carrier_anc, node_xform,
                          active_obj, collection, warnings,
                          carrier_rest_matrices=None, root_rest_matrix=None):
@@ -2474,6 +2881,28 @@ def _build_light_objects(parsed, node_objects, carrier_anc, node_xform,
     if not parsed.lights:
         return lights
     light_param_defs = _load_light_param_defs()
+    # 0.14.1 (Fix A): the P13-fallback warning is emitted once per
+    # import, not once per photometric light (see the "param" branch).
+    photometric_fallback_warned = False
+    # 0.14.2 (P14): whether the spill-alpha hook is live is checked
+    # once per import (see _spill_alpha_live below); the spill
+    # fallback warning fires per light, as in 0.14.1, but only when
+    # the hook is NOT live (when it is, the alpha is preserved and
+    # there is nothing to warn about).
+    _spill_alpha_hook_live = None
+
+    def _spill_alpha_live():
+        nonlocal _spill_alpha_hook_live
+        if _spill_alpha_hook_live is None:
+            _ensure_xp2b_patch()
+            try:
+                from . import xplane_patch_xp2b as _patch_mod
+                _spill_alpha_hook_live = (
+                    _patch_mod.spill_alpha_hook_active())
+            except Exception:
+                _spill_alpha_hook_live = False
+        return _spill_alpha_hook_live
+
     warned_unknown = set()
     # 0.11.0 (A13 frame-1 aim): (light object, world aim quaternion)
     # for aimed lights whose carrier is keyed — recomputed at frame 1
@@ -2505,6 +2934,15 @@ def _build_light_objects(parsed, node_objects, carrier_anc, node_xform,
         blender_type = "POINT"
         aim_xp = None
         custom_fields = None
+        # 0.14.1 (Fix A): the LIGHT_PARAM params actually written to
+        # XP2B, and whether the "cd" suffix is kept in them (set in the
+        # "param" branch below; defaults are the verbatim record).
+        export_params = record.params
+        keep_photometric_cd = False
+        # 0.14.2 (P14): the original R G B A tokens of a custom /
+        # spill_custom light, kept verbatim so the hook can restore
+        # them at export time (set in the branches below).
+        custom_rgba = None
         if record.kind == "custom":
             tokens = record.params.split()
             if len(tokens) < 10:
@@ -2519,8 +2957,11 @@ def _build_light_objects(parsed, node_objects, carrier_anc, node_xform,
                 # numerically in the wrong slot.  Lights are additive,
                 # so the alpha is folded into the RGB exactly as for
                 # spill lights (visually exact); Blender energy is left
-                # at its default and the re-export writes that default
-                # in slot 4.
+                # at its default.  0.14.2 (P14): the original R G B A
+                # tokens are kept verbatim (custom_rgba) and the hook
+                # restores them at export time, so the re-export writes
+                # the original alpha instead of the default energy;
+                # without the hook the 0.14.1 behaviour applies.
                 alpha = float(tokens[3])
                 custom_fields = {
                     "color": (float(tokens[0]) * alpha,
@@ -2532,6 +2973,7 @@ def _build_light_objects(parsed, node_objects, carrier_anc, node_xform,
                            float(tokens[7]), float(tokens[8])),
                     "dataref": tokens[9],
                 }
+                custom_rgba = tokens[0:4]
             except ValueError:
                 warnings.append(
                     f"LIGHT_CUSTOM at {tuple(round(c, 3) for c in record.position)} "
@@ -2561,15 +3003,20 @@ def _build_light_objects(parsed, node_objects, carrier_anc, node_xform,
             # 0.11.0 (DESIGN-0.11 A10): lights are additive, so the
             # alpha is folded into the colour (visually exact — the
             # Laminar blog: "just set alpha to 1.0 and use darker
-            # colors!").  The original alpha is kept as an inspection
-            # property; the re-export writes alpha 1 with dimmed RGB.
-            # Alpha 0 folds to black (0,0,0) = not drawn, matching the
-            # sim.  Blender Light.color clamps to 0-1, so source RGB
-            # above 1 could clamp — no spill RGB in the validation set
-            # exceeds 1.
+            # colors!").  0.14.2 (P14): the original R G B A tokens are
+            # kept verbatim (custom_rgba) and the hook restores them at
+            # export time, so the re-export writes the original alpha
+            # with the original RGB; only without the hook does it
+            # write alpha 1 with dimmed RGB (0.14.1 behaviour, warned
+            # about below).  Alpha 0 folds to black (0,0,0) = not
+            # drawn, matching the sim.  Blender Light.color clamps to
+            # 0-1, so source RGB above 1 could clamp in the preview —
+            # the export is unaffected, it restores the stored tokens.
             custom_fields["color"] = tuple(
                 c * custom_fields["alpha"] for c in custom_fields["color"])
-            if abs(custom_fields["alpha"] - 1.0) > 1e-6:
+            custom_rgba = tokens[0:4]
+            if (abs(custom_fields["alpha"] - 1.0) > 1e-6
+                    and not _spill_alpha_live()):
                 warnings.append(
                     f"LIGHT_SPILL_CUSTOM at {tuple(round(c, 3) for c in record.position)} "
                     f"has alpha {custom_fields['alpha']:g} folded into colour "
@@ -2580,6 +3027,67 @@ def _build_light_objects(parsed, node_objects, carrier_anc, node_xform,
                 aim_xp = custom_fields["direction"]
         elif record.kind == "param":
             aim_xp = _light_param_direction(record.name, record.params, light_param_defs)
+            # 0.14.1 (Fix A): a photometric "cd" intensity (e.g.
+            # 765000cd) roundtrips verbatim ONLY when the P13 patch
+            # hook is live — it strips the suffix for XP2B's own
+            # float() validation at export time and the verbatim token
+            # is what gets written.  When the hook is not active
+            # (XPlane2Blender missing, or a future version whose
+            # XPlaneLight.collect no longer matches), fall back to the
+            # 0.14.0 behaviour — strip the suffix here, so the export
+            # still succeeds (without the unit) instead of failing
+            # outright.  No numeric value is ever changed.
+            export_params = record.params
+            keep_photometric_cd = False
+            if getattr(record, "photometric_cd", False):
+                _ensure_xp2b_patch()
+                try:
+                    from . import xplane_patch_xp2b as _patch_mod
+                    keep_photometric_cd = (
+                        _patch_mod.photometric_cd_hook_active())
+                except Exception:
+                    keep_photometric_cd = False
+                if not keep_photometric_cd:
+                    export_params = strip_photometric_suffixes(record.params)
+                    # One summary warning, not one per line — a lights
+                    # file can carry 54 such intensities (same rule as
+                    # the parser's photometric summary warning).
+                    if not photometric_fallback_warned:
+                        photometric_fallback_warned = True
+                        warnings.append(
+                            "WARNING: photometric 'cd' intensities are "
+                            "present, but the XP2B patch hook (P13) is "
+                            "not active, so the suffix was stripped at "
+                            "import (0.14.0 behaviour) — the re-export "
+                            "writes plain intensities")
+            # 0.13.0: a LIGHT_PARAM short of its LIGHT_PARAM_DEF cancels
+            # the WHOLE XPlane2Blender export (xplane_light.py logs an
+            # error over it and writes 0 bytes — the Level Up
+            # 737_lights.obj case, one line missing its INDEX token).
+            # 0.14.0: the short light is SKIPPED (not imported) so the
+            # export can succeed — no parameter value is invented, and
+            # the loud warning still names the file's line.  Only the
+            # known-def short case is skipped; the unknown-name case
+            # below stays warn-only (XP2B writes unknown names
+            # verbatim).
+            n_params = len(record.params.split())
+            columns = light_param_defs.get(record.name) if light_param_defs else None
+            if columns is not None and n_params < len(columns):
+                warnings.append(
+                    f"WARNING: Line {record.line_no}: LIGHT_PARAM "
+                    f"'{record.name}' has only {n_params} parameter(s) "
+                    f"but LIGHT_PARAM_DEF requires {len(columns)} "
+                    f"({', '.join(columns)}); the light is skipped so "
+                    "the export can succeed — fix the source line "
+                    "(no parameter value was invented)")
+                continue
+            elif columns is None and n_params < 6:
+                warnings.append(
+                    f"WARNING: Line {record.line_no}: LIGHT_PARAM "
+                    f"'{record.name}' has only {n_params} parameter(s) "
+                    "and no LIGHT_PARAM_DEF is known for it (fewer than "
+                    "6 is suspicious — the common def is R G B INDEX "
+                    "SIZE WIDTH)")
             if (light_param_defs and record.name not in light_param_defs
                     and record.name not in warned_unknown):
                 warned_unknown.add(record.name)
@@ -2669,13 +3177,32 @@ def _build_light_objects(parsed, node_objects, carrier_anc, node_xform,
             obj["xplane_light_kind"] = record.kind
             obj["xplane_light_name"] = record.name
             obj["xplane_light_params"] = record.params
+            # 0.14.1 (Fix A): marker the P13 patch hook keys off — the
+            # light's params carry a photometric "cd" suffix that
+            # XP2B's float() validation would reject.  Set only when
+            # the hook is live and the suffix is kept (see the "param"
+            # branch above); without it the hook leaves the light
+            # untouched, exactly like the line/noop markers.
+            if record.kind == "param" and keep_photometric_cd:
+                obj["xplane_light_photometric_cd"] = True
             # 0.11.0 (A10): the original spill/custom alpha, folded
-            # into data.color above (the re-export writes alpha 1 /
-            # the default energy in that slot).
+            # into data.color above (without the P14 hook the re-export
+            # writes alpha 1 / the default energy in that slot).
             if record.kind == "spill_custom" and custom_fields is not None:
                 obj["xplane_light_spill_alpha"] = float(custom_fields["alpha"])
             elif record.kind == "custom" and custom_fields is not None:
                 obj["xplane_light_custom_alpha"] = float(custom_fields["alpha"])
+            # 0.14.2 (P14): marker the hook keys off + the original
+            # R G B A tokens it restores into the exported line.  Set
+            # only when the hook is live and the tokens were kept (see
+            # the branches above); without them the hook leaves the
+            # light untouched, exactly like the photometric_cd marker.
+            if (record.kind in ("custom", "spill_custom")
+                    and custom_fields is not None
+                    and custom_rgba is not None
+                    and _spill_alpha_live()):
+                obj["xplane_light_spill_rgba"] = " ".join(custom_rgba)
+                obj["xplane_light_spill_alpha_exact"] = True
         except Exception:
             pass
         if parsed.lods:
@@ -2687,7 +3214,7 @@ def _build_light_objects(parsed, node_objects, carrier_anc, node_xform,
             data.xplane.type = _LIGHT_XP_TYPES.get(record.kind, "param")
             data.xplane.name = record.name
             if record.kind == "param":
-                data.xplane.params = record.params
+                data.xplane.params = export_params
             elif record.kind == "custom" and custom_fields is not None:
                 # 0.11.0 (A10): energy is NOT set from the file — the
                 # 4th token is alpha (folded into data.color above);
@@ -2770,12 +3297,15 @@ def _build_emitter_objects(parsed, node_objects, carrier_anc, node_xform,
             # _build_light_objects); node_xform is the fallback only.
             if carrier_rest_matrices is not None and carrier in carrier_rest_matrices:
                 parent_matrix = carrier_rest_matrices[carrier]
+                parent_is_world = True
             else:
                 parent_matrix = _matrix4_from_xform12(node_xform[carrier])
+                parent_is_world = False
         else:
             parent = active_obj
             parent_matrix = (root_rest_matrix if root_rest_matrix is not None
                              else Matrix.Identity(4))
+            parent_is_world = True
         location = parent_matrix.inverted() @ Vector(
             emitter.world_position_blender)
         if xp2b_path:
@@ -2790,9 +3320,22 @@ def _build_emitter_objects(parsed, node_objects, carrier_anc, node_xform,
             psi, the, phi = emitter.direction
             # XP2B writes phi=-eulerZ, theta=eulerX, psi=eulerY
             # (xplane_empty.py:87-98), so the importer sets the exact
-            # inverse: euler = (the, phi, -psi).
-            obj.rotation_euler = (
-                math.radians(the), math.radians(phi), math.radians(-psi))
+            # inverse: euler = (the, phi, -psi).  0.14.0: compose the
+            # attached-orientation correction (see
+            # _attached_rotation_correction) so the Empty's world
+            # rotation equals the file-stack reading.
+            if parent_is_world:
+                corr = _attached_rotation_correction(
+                    parsed, emitter.node, parent_matrix, root_rest_matrix)
+            else:
+                corr = None
+            if corr is not None:
+                raw = Euler((math.radians(the), math.radians(phi),
+                             math.radians(-psi)), "XYZ")
+                obj.rotation_euler = (corr @ raw.to_matrix()).to_euler("XYZ")
+            else:
+                obj.rotation_euler = (
+                    math.radians(the), math.radians(phi), math.radians(-psi))
             try:
                 props = obj.xplane.special_empty_props
                 props.special_type = "emitter_particle"
@@ -2878,12 +3421,15 @@ def _build_magnet_objects(parsed, node_objects, carrier_anc, node_xform,
             parent = node_objects[carrier]
             if carrier_rest_matrices is not None and carrier in carrier_rest_matrices:
                 parent_matrix = carrier_rest_matrices[carrier]
+                parent_is_world = True
             else:
                 parent_matrix = _matrix4_from_xform12(node_xform[carrier])
+                parent_is_world = False
         else:
             parent = active_obj
             parent_matrix = (root_rest_matrix if root_rest_matrix is not None
                              else Matrix.Identity(4))
+            parent_is_world = True
         location = parent_matrix.inverted() @ Vector(
             magnet.world_position_blender)
         if effective_cockpit and xp2b:
@@ -2897,9 +3443,21 @@ def _build_magnet_objects(parsed, node_objects, carrier_anc, node_xform,
             phi, theta, psi = magnet.direction
             # XP2B writes phi=-eulerZ, theta=eulerX, psi=eulerY
             # (xplane_empty.py:107-130), so the importer sets the
-            # exact inverse: euler = (theta, psi, -phi).
-            obj.rotation_euler = (
-                math.radians(theta), math.radians(psi), math.radians(-phi))
+            # exact inverse: euler = (theta, psi, -phi).  0.14.0:
+            # compose the attached-orientation correction (see
+            # _attached_rotation_correction).
+            if parent_is_world:
+                corr = _attached_rotation_correction(
+                    parsed, magnet.node, parent_matrix, root_rest_matrix)
+            else:
+                corr = None
+            if corr is not None:
+                raw = Euler((math.radians(theta), math.radians(psi),
+                             math.radians(-phi)), "XYZ")
+                obj.rotation_euler = (corr @ raw.to_matrix()).to_euler("XYZ")
+            else:
+                obj.rotation_euler = (
+                    math.radians(theta), math.radians(psi), math.radians(-phi))
             try:
                 props = obj.xplane.special_empty_props
                 props.special_type = "magnet"
@@ -2924,9 +3482,14 @@ def _build_magnet_objects(parsed, node_objects, carrier_anc, node_xform,
             continue
         # Fallback: verbatim carry on the file-root object (DESIGN-0.10
         # §2.1).  The position is the effective rest-pose world position
-        # in X-Plane coordinates, not the raw local numbers.
+        # in X-Plane coordinates, not the raw local numbers — and so is
+        # the orientation: 0.14.2 composes the node-stack rotation into
+        # the angles (see _magnet_verbatim_direction), because the line
+        # is written outside any ANIM block and X-Plane reads it in the
+        # file frame.  The raw angles alone lost the statics folded into
+        # a keyed_rot carrier (~90 deg off).
         x, y, z = _blender_to_xp_vec(magnet.world_position_blender)
-        phi, theta, psi = magnet.direction
+        phi, theta, psi = _magnet_verbatim_direction(parsed, magnet)
         value = (
             f"{magnet.debug_name} {magnet.magnet_type} "
             f"{x:.6g} {y:.6g} {z:.6g} {phi:.6g} {theta:.6g} {psi:.6g}")
@@ -2984,6 +3547,16 @@ def _build_wheel_objects(parsed, node_objects, carrier_anc, node_xform,
     Partial ("implemented, awaiting test file") until a real XP12 file
     proves the sim reads them.  A CIRCLE display type (not PLAIN_AXES /
     SPHERE) marks the Empty as a wheel in the viewport.
+
+    0.14.0 (GEAR): the orientation semantics ARE resolved — the line's
+    (phi, theta, psi) are read in the file-stack frame at the line
+    (OBJ8 spec animation rule; the visual tyre's orientation in the
+    sim includes the same statics, so the physics wheel must too).
+    The Empty's local rotation therefore carries the
+    attached-orientation correction (see
+    :func:`_attached_rotation_correction`): without it a wheel under
+    a keyed_rot carrier lost the statics folded into the bone's axis
+    and re-exported ~90 deg off (A330/SF-50 nose gear).
     """
     objects = []
     if not parsed.landing_gears:
@@ -2995,12 +3568,15 @@ def _build_wheel_objects(parsed, node_objects, carrier_anc, node_xform,
             parent = node_objects[carrier]
             if carrier_rest_matrices is not None and carrier in carrier_rest_matrices:
                 parent_matrix = carrier_rest_matrices[carrier]
+                parent_is_world = True
             else:
                 parent_matrix = _matrix4_from_xform12(node_xform[carrier])
+                parent_is_world = False
         else:
             parent = active_obj
             parent_matrix = (root_rest_matrix if root_rest_matrix is not None
                              else Matrix.Identity(4))
+            parent_is_world = True
         location = parent_matrix.inverted() @ Vector(
             gear.world_position_blender)
         if xp2b:
@@ -3012,8 +3588,21 @@ def _build_wheel_objects(parsed, node_objects, carrier_anc, node_xform,
             obj.parent = parent
             obj.location = location
             phi, theta, psi = gear.direction
-            obj.rotation_euler = (
-                math.radians(theta), math.radians(psi), math.radians(-phi))
+            # 0.14.0: compose the attached-orientation correction
+            # (see _attached_rotation_correction) so the Empty's world
+            # rotation equals the file-stack reading.
+            if parent_is_world:
+                corr = _attached_rotation_correction(
+                    parsed, gear.node, parent_matrix, root_rest_matrix)
+            else:
+                corr = None
+            if corr is not None:
+                raw = Euler((math.radians(theta), math.radians(psi),
+                             math.radians(-phi)), "XYZ")
+                obj.rotation_euler = (corr @ raw.to_matrix()).to_euler("XYZ")
+            else:
+                obj.rotation_euler = (
+                    math.radians(theta), math.radians(psi), math.radians(-phi))
             try:
                 props = obj.xplane.special_empty_props
                 props.special_type = "wheel"
@@ -3702,6 +4291,15 @@ def _build_animated_objects(
     # mix of drawn and no-draw (ATTR_draw_disable) triangles, so the
     # dominant material in slot 0 (the one XPlane2Blender reads) always
     # carries the right draw flag for the whole object.
+    # 0.14.2: the _spec name suffix is added only when the file has two
+    # or more distinct effective specular levels (same rule as the
+    # static path) — a single-level file keeps its exact 0.14.1 mesh
+    # names.
+    _rig_spec_levels = {round(float(s.shiny), 4)
+                        if getattr(s, "shiny_set", False)
+                        else round(float(s.specular), 4)
+                        for s in parsed.material_specs}
+    _rig_multi_spec_levels = len(_rig_spec_levels) > 1
     node_xform = [
         _xform12(fold[i] @ _matrix_from_rows(mat_to_blender(acc_static[i])))
         for i in range(total_nodes)
@@ -3724,11 +4322,16 @@ def _build_animated_objects(
         # state that joins the bucket key — a mixed bucket would export
         # the dominant material's flag for the rest (the 0.11.0 A2
         # pattern, extended to hud_glass / device / luminance / lod).
+        # 0.14.2: the effective specular level joins the key too, for
+        # the same reason (XP2B reads one material per mesh): batches
+        # at different levels in one bucket would all export the
+        # dominant level (c172/cockpit_panel_G1000.obj, 1.0 + 0.2).
         lod_index = (int(parsed.lod_tri[tri_index])
                      if tri_index < len(parsed.lod_tri) else 0)
         hud_glass = False
         device_key = None
         cockpit_luminance = None
+        spec_level = 0.0
         if tri_index < len(parsed.face_materials):
             spec = parsed.material_specs[int(parsed.face_materials[tri_index])]
             draw_disabled = bool(spec.draw_disabled)
@@ -3752,10 +4355,13 @@ def _build_animated_objects(
             hud_glass = bool(getattr(spec, "hud_glass", False))
             device_key = getattr(spec, "cockpit_device", None)
             cockpit_luminance = getattr(spec, "cockpit_luminance", None)
+            spec_level = (round(float(spec.shiny), 4)
+                          if getattr(spec, "shiny_set", False)
+                          else round(float(spec.specular), 4))
         key = (parent_key, manip_index, light_index, draw_disabled,
                hard_key, poly_os, shadow_local, draped, solid_camera,
                cockpit_region, hud_glass, device_key, cockpit_luminance,
-               lod_index)
+               lod_index, spec_level)
         entry = buckets.get(key)
         if entry is None:
             entry = ([], [])
@@ -3815,8 +4421,12 @@ def _build_animated_objects(
         # called after mesh.update() (without it Blender crashes) — so
         # the two-update structure stays.  Verified identical loop
         # normals to the tuple path.
+        # compat: on 3.6/4.0 the call is ignored unless use_auto_smooth
+        # is on (compat.set_custom_normals enables it); on 4.1+ the
+        # property is gone and the helper is a plain call.
         if _np is not None:
-            mesh.normals_split_custom_set(
+            compat.set_custom_normals(
+                mesh,
                 _np.frombuffer(normals, dtype=_np.float32)
                 .astype(_np.float64).reshape(-1, 3))
         else:
@@ -3824,7 +4434,7 @@ def _build_animated_objects(
                 (normals[i], normals[i + 1], normals[i + 2])
                 for i in range(0, nloops * 3, 3)
             ]
-            mesh.normals_split_custom_set(normal_tuples)
+            compat.set_custom_normals(mesh, normal_tuples)
         mesh.update()
         for mat_index in order:
             mesh.materials.append(materials[mat_index])
@@ -3865,17 +4475,17 @@ def _build_animated_objects(
                        k[10],
                        k[11] is not None, k[11][0] if k[11] is not None else "",
                        k[12] is not None, k[12] if k[12] is not None else -1,
-                       k[13]),
+                       k[13], k[14]),
     )
     for (parent_key, manip_index, light_index, draw_disabled,
          hard_key, poly_os, shadow_local, draped, solid_camera,
          cockpit_region, hud_glass, device_key, cockpit_luminance,
-         lod_index) in ordered_keys:
+         lod_index, spec_level) in ordered_keys:
         tri_indices, tri_transforms = buckets[(
             parent_key, manip_index, light_index, draw_disabled,
             hard_key, poly_os, shadow_local, draped, solid_camera,
             cockpit_region, hud_glass, device_key, cockpit_luminance,
-            lod_index)]
+            lod_index, spec_level)]
         if parent_key is None:
             mesh_name = base_name
         else:
@@ -3908,6 +4518,10 @@ def _build_animated_objects(
             mesh_name += "_hud"
         if device_key is not None:
             mesh_name += f"_dev{_device_suffix(device_key[0])}"
+        # 0.14.2: suffix only when the file splits on specular at all,
+        # so single-level mesh names stay exactly as in 0.14.1.
+        if spec_level and _rig_multi_spec_levels:
+            mesh_name += f"_spec{spec_level:g}"
         if lod_index > 0:
             mesh_name += f"_lod{lod_index}"
         obj, skipped = make_mesh_object(mesh_name, tri_indices, tri_transforms)
@@ -4237,10 +4851,15 @@ def _build_animated_objects(
     }
 
 
+class _NoStaticMesh(XPlaneObjError):
+    """Valid OBJ without mesh geometry requested by Static Model."""
+
+
 def import_file(
     context,
     filepath: str,
     *,
+    mesh_only: bool = False,
     use_textures: bool = True,
     apply_animation_pose: bool = True,
     include_hidden: bool = False,
@@ -4255,6 +4874,8 @@ def import_file(
 ) -> ImportResult:
     """Import an X-Plane OBJ8 file.
 
+    ``mesh_only`` is the explicit Static Model preset. It suppresses wheel
+    helpers and respects the hidden geometry checkbox even for click-spots.
     ``import_animations`` selects the beta rig: the static-pose options
     (``apply_animation_pose``, ``evaluate_keyframes``, ``animation_value``)
     only affect the default flattened mesh import; the rig always keeps the
@@ -4280,6 +4901,8 @@ def import_file(
     (0.0–1.0 of this file) fed by the parser's line callback, so a
     caller can keep a progress bar moving during a large file.
     """
+    if mesh_only and (automatic_identification or import_animations):
+        raise ValueError("Static Model requires manual mode without a rig")
     filepath = os.path.abspath(filepath)
 
     def do_parse(hidden: bool):
@@ -4324,6 +4947,7 @@ def import_file(
         _parsed = parse_xplane_obj(
             filepath,
             include_hidden=hidden,
+            preserve_clickspots=not mesh_only,
             apply_animation_pose=apply_animation_pose,
             animation_value=(float(animation_value) if evaluate_keyframes and not _rig_mode else None),
             collect_animations=_rig_mode,
@@ -4350,21 +4974,43 @@ def import_file(
     # With include_hidden=True the hidden triangles keep draw=False on
     # their materials, so XP2B re-exports them with ATTR_draw_disable —
     # still hidden in the sim; the retry is semantics-preserving.
+    # 0.14.0 (C5): the 0-visible case gets its own retry — the XP12
+    # Cessna_172SP_cockpit.obj has 0 visible triangles and 6,538 hidden
+    # click-spot triangles carrying manipulators, which the single-OBJ
+    # path refused while the .acf path retried and imported it.  The
+    # two paths now agree: a file with no visible triangles but hidden
+    # ones carrying manipulators is re-imported with hidden geometry
+    # instead of raising.  Files with no hidden manipulators (lights /
+    # emitters-only, or genuinely empty files) keep the raise.
     hidden_retried = False
     hidden_retry_message = ""
-    if not include_hidden:
+    if not include_hidden and not mesh_only:
         _visible = (parsed.emitted_triangles
                     - parsed.emitted_hidden_triangles)
         _hidden = (parsed.skipped_hidden_triangles
                    + parsed.emitted_hidden_triangles)
         if _visible > 0 and should_retry_hidden(_visible, _hidden):
             parsed, rig_mode, detection, cockpit_override = do_parse(True)
+            # The re-parse was done with hidden geometry: the rest of
+            # import_file (triangle check, xplane_hidden_included)
+            # must see the effective setting, not the requested one.
+            include_hidden = True
             hidden_retried = True
             hidden_retry_message = (
                 "few visible, many hidden — re-imported with hidden "
                 f"geometry ({_visible} visible + "
                 f"{parsed.emitted_hidden_triangles} "
                 "hidden triangles)")
+            print(f"X-Plane OBJ import: {hidden_retry_message}")
+        elif _visible == 0 and parsed.hidden_manip_triangles > 0:
+            parsed, rig_mode, detection, cockpit_override = do_parse(True)
+            include_hidden = True
+            hidden_retried = True
+            hidden_retry_message = (
+                "no visible triangles — re-imported with hidden "
+                f"geometry ({parsed.emitted_hidden_triangles} hidden "
+                f"triangles, {parsed.hidden_manip_triangles} carrying "
+                "manipulators)")
             print(f"X-Plane OBJ import: {hidden_retry_message}")
     # 0.7.0: a lights-only file (0 triangles, LIGHT_* lines) imports in rig
     # mode as a lights rig (no mesh).  Static mode keeps the error, with a
@@ -4403,7 +5049,7 @@ def import_file(
         if parsed.lights and not rig_mode:
             extra += (
                 f" (the file has {len(parsed.lights)} light(s); enable "
-                "'Import Animations as Rig' to import them)"
+                "'Automatic Configuration' to import them)"
             )
         if parsed.emitters:
             # 0.8.1: name the emitters in the error so the reason is
@@ -4412,9 +5058,10 @@ def import_file(
             extra += (
                 f" (the file has {len(parsed.emitters)} particle emitter(s)"
                 f"{' (' + parsed.particle_system + ')' if parsed.particle_system else ''}"
-                "; enable 'Import Animations as Rig' to import them as emitters)"
+                "; enable 'Automatic Configuration' to import them as emitters)"
             )
-        raise XPlaneObjError(
+        error = _NoStaticMesh if mesh_only else XPlaneObjError
+        raise error(
             "The file contains no importable triangles in its main LOD" + extra + "."
         )
 
@@ -4531,20 +5178,39 @@ def import_file(
     # 0.12.0 (B1/C1/C5/C3): the static key gains hud_glass / device /
     # luminance (per-material, like the rig buckets) and the LOD bucket
     # (per-triangle, so the group key is (state, lod)).
+    # 0.14.2: the effective specular level joins the key — XP2B reads
+    # one material per mesh, so batches at different levels in one
+    # mesh would all export the dominant level (real file:
+    # c172/cockpit_panel_G1000.obj, 7824 triangles at 1.0 + 804 at
+    # 0.2).  Only that file in the 89-file suite has two levels, so
+    # the split adds exactly one mesh there and none elsewhere.  The
+    # _spec name suffix is added only when the file has two or more
+    # distinct levels — a single-level file keeps its exact 0.14.1
+    # mesh names.
+    _spec_levels = {round(float(s.shiny), 4)
+                    if getattr(s, "shiny_set", False)
+                    else round(float(s.specular), 4)
+                    for s in parsed.material_specs}
+    _multi_spec_levels = len(_spec_levels) > 1
+
     def _static_state_key(spec):
+        eff_specular = (round(float(spec.shiny), 4)
+                        if getattr(spec, "shiny_set", False)
+                        else round(float(spec.specular), 4))
         return ((spec.hard_surface, bool(spec.hard_deck)),
                 int(spec.poly_os), bool(spec.shadow_local),
                 bool(spec.draped), bool(spec.solid_camera),
                 spec.cockpit_region,
                 bool(getattr(spec, "hud_glass", False)),
                 getattr(spec, "cockpit_device", None),
-                getattr(spec, "cockpit_luminance", None))
+                getattr(spec, "cockpit_luminance", None),
+                eff_specular)
 
     def _static_suffix(key):
         state, lod_index = key
         (hard_key, poly_os, shadow_local, draped, solid_camera,
          cockpit_region, hud_glass, device_key,
-         cockpit_luminance) = state
+         cockpit_luminance, eff_specular) = state
         suffix = ""
         if hard_key[0]:
             suffix += f"_hard{hard_key[0]}"
@@ -4564,6 +5230,11 @@ def import_file(
             suffix += "_hud"
         if device_key is not None:
             suffix += f"_dev{_device_suffix(device_key[0])}"
+        # 0.14.2: only when the file splits on specular at all (see the
+        # note above _static_state_key), so single-level mesh names
+        # stay exactly as in 0.14.1.
+        if eff_specular and _multi_spec_levels:
+            suffix += f"_spec{eff_specular:g}"
         if lod_index > 0:
             suffix += f"_lod{lod_index}"
         return suffix
@@ -4577,7 +5248,7 @@ def import_file(
             groups.setdefault((_static_state_key(spec), lod_index), []).append(tri_index)
     else:
         groups = {(((None, False), 0, True, False, False, None,
-                    False, None, None), 0):
+                    False, None, None, 0.0), 0):
                   list(range(len(parsed.face_materials)))}
     # Default key first, so the plain mesh keeps the base name and
     # becomes the root object; the rest sort like the rig buckets.
@@ -4589,7 +5260,7 @@ def import_file(
                        k[0][6],
                        k[0][7] is not None, k[0][7][0] if k[0][7] is not None else "",
                        k[0][8] is not None, k[0][8] if k[0][8] is not None else -1,
-                       k[1]),
+                       k[0][9], k[1]),
     )
 
     def make_static_mesh(mesh_name, tri_indices):
@@ -4641,8 +5312,11 @@ def import_file(
         # 0.8.1: float64 (N, 3) array instead of a tuple list (see
         # make_mesh_object — a float32 array segfaults Blender 4.1.1, and the
         # call must follow mesh.update()).
+        # compat: see make_mesh_object — on 3.6/4.0 use_auto_smooth must
+        # be on for the split normals to take effect (B3).
         if _np is not None:
-            mesh.normals_split_custom_set(
+            compat.set_custom_normals(
+                mesh,
                 _np.frombuffer(normals, dtype=_np.float32)
                 .astype(_np.float64).reshape(-1, 3))
         else:
@@ -4650,7 +5324,7 @@ def import_file(
                 (normals[i], normals[i + 1], normals[i + 2])
                 for i in range(0, nloops * 3, 3)
             ]
-            mesh.normals_split_custom_set(normal_tuples)
+            compat.set_custom_normals(mesh, normal_tuples)
         mesh.update()
         for mat_index in order:
             mesh.materials.append(materials[mat_index])
@@ -4717,7 +5391,7 @@ def import_file(
     # frame, so the builders run with rig_mode=False and a single
     # identity node transform; everything parents under the root mesh.
     static_warnings: List[str] = []
-    wheel_objects = _build_wheel_objects(
+    wheel_objects = [] if mesh_only else _build_wheel_objects(
         parsed, {}, [None], [_xform12(Matrix.Identity(4))],
         obj, build_context.collection, static_warnings,
         root_rest_matrix=obj.matrix_world.copy())
@@ -4772,11 +5446,12 @@ def import_file(
 def _light_warning_lines(obj) -> List[str]:
     """Loud 0.9.0 light warnings from an imported root's rig warnings.
 
-    Only the LIGHT_NAMED param-def and LIGHT_SPILL_CUSTOM alpha
-    warnings: the import report must show them, not bury them in the
-    console-only rig warnings (a param-def LIGHT_NAMED cancels the
-    whole XPlane2Blender export in the real UI; a spill alpha != 1
-    never roundtrips).
+    Only the LIGHT_NAMED param-def, LIGHT_PARAM short-list and
+    LIGHT_SPILL_CUSTOM alpha warnings: the import report must show
+    them, not bury them in the console-only rig warnings (a param-def
+    LIGHT_NAMED cancels the whole XPlane2Blender export in the real
+    UI; a short LIGHT_PARAM does the same; a spill alpha != 1 never
+    roundtrips).
     """
     try:
         warnings = json.loads(obj.get("xplane_animation_warnings", "[]"))
@@ -4784,7 +5459,8 @@ def _light_warning_lines(obj) -> List[str]:
         return []
     return [w for w in warnings
             if isinstance(w, str)
-            and ("LIGHT_NAMED" in w or "LIGHT_SPILL_CUSTOM" in w)]
+            and ("LIGHT_NAMED" in w or "LIGHT_SPILL_CUSTOM" in w
+                 or "LIGHT_PARAM" in w)]
 
 
 def _auto_report_lines(detection) -> List[str]:
@@ -4821,6 +5497,46 @@ def _auto_report_lines(detection) -> List[str]:
     return lines
 
 
+def _static_model(operator):
+    return not operator.automatic_identification and not operator.import_animations
+
+
+def _draw_import_settings(operator, *, aircraft):
+    """Shared file browser and redo layout for Blender 4.1."""
+    layout = operator.layout
+    layout.use_property_split = False
+    layout.use_property_decorate = False
+
+    def section(prop, title):
+        expanded = getattr(operator, prop)
+        box = layout.box()
+        box.prop(operator, prop, text=title, emboss=False,
+                 icon="TRIA_DOWN" if expanded else "TRIA_RIGHT")
+        return box.column(align=True) if expanded else None
+
+    settings = layout.column(align=True)
+    settings.prop(operator, "automatic_identification")
+    if not operator.automatic_identification:
+        # Invert the existing rig flag so scripts and saved presets stay compatible.
+        settings.prop(operator, "import_animations", text="Static Model", invert_checkbox=True)
+
+    geometry = section("show_geometry", "Geometry & Materials")
+    if geometry is not None:
+        geometry.prop(operator, "use_textures")
+        geometry.prop(operator, "include_hidden")
+
+    if _static_model(operator) and not aircraft:
+        return
+    options = section("show_options", "Aircraft" if aircraft else "Additional Options")
+    if options is not None:
+        if aircraft:
+            options.prop(operator, "place_by_acf_offsets")
+            options.prop(operator, "include_unreferenced")
+        if not _static_model(operator):
+            options.prop(operator, "import_vrconfig")
+
+
+
 class IMPORT_SCENE_OT_xplane_obj(Operator, ImportHelper):
     """Import an X-Plane OBJ8 model with its materials and textures"""
 
@@ -4836,15 +5552,8 @@ class IMPORT_SCENE_OT_xplane_obj(Operator, ImportHelper):
     # evaluate_keyframes, animation_value) are hidden — not greyed out —
     # and their stored values are ignored by import_file().
     automatic_identification: BoolProperty(
-        name="Automatic identification",
-        description=(
-            "Detect the import settings from the OBJ file itself: rig mode when "
-            "it has keyframed animation, hide/show rules, manipulators, lights "
-            "or light levels; cockpit layer when it has cockpit content or a "
-            "cockpit/panel filename; native pose (frame 0 = dataref 0) in rig "
-            "mode, parked pose otherwise. Turn off to set every option manually, "
-            "as in 0.7.0."
-        ),
+        name="Automatic Configuration",
+        description="Detect rig, pose and cockpit settings per OBJ. Turn off to choose Static Model",
         default=True,
     )
     use_textures: BoolProperty(
@@ -4853,6 +5562,7 @@ class IMPORT_SCENE_OT_xplane_obj(Operator, ImportHelper):
         default=True,
     )
     apply_animation_pose: BoolProperty(
+        options={"HIDDEN", "SKIP_SAVE"},
         name="Apply Static Animation Placement",
         description=(
             "Default import only (ignored when 'Import Animations as Rig' is on): "
@@ -4864,6 +5574,7 @@ class IMPORT_SCENE_OT_xplane_obj(Operator, ImportHelper):
         default=True,
     )
     evaluate_keyframes: BoolProperty(
+        options={"HIDDEN", "SKIP_SAVE"},
         name="Evaluate Keyframed Animations",
         description=(
             "Default import only (ignored when 'Import Animations as Rig' is on). "
@@ -4876,6 +5587,7 @@ class IMPORT_SCENE_OT_xplane_obj(Operator, ImportHelper):
         default=False,
     )
     animation_value: FloatProperty(
+        options={"HIDDEN", "SKIP_SAVE"},
         name="Keyframe Dataref Value",
         description=(
             "Default import only (ignored when 'Import Animations as Rig' is on): "
@@ -4892,32 +5604,19 @@ class IMPORT_SCENE_OT_xplane_obj(Operator, ImportHelper):
         default=False,
     )
     import_animations: BoolProperty(
+        options={"SKIP_SAVE"},
         name="Import Animations as Rig (Beta)",
-        description=(
-            "Beta: keep keyframed ANIM_rotate/ANIM_trans blocks as a compact rig "
-            "of animated Empties with Actions instead of flattening a static pose. "
-            "Works on its own (the static-pose options above are ignored in this "
-            "mode). Frame 0 is the native pose (every keyed block at dataref 0, "
-            "as written in the OBJ, with no parked / gear ground-pose correction); "
-            "frames 1-100 sweep the datarefs across their keyed ranges. Keeps "
-            "ANIM_hide/show visibility rules (as show/hide datarefs, never as "
-            "hidden objects) and ANIM_keyframe_loop values. Keeps manipulators "
-            "(ATTR_manip_*, typed where the rig can reproduce them, carried "
-            "verbatim otherwise), ATTR_light_level and LIGHT_* lights. "
-            "Particles are not imported yet"
-        ),
+        description="Static Model imports meshes without animation or helpers. Uncheck Static Model to force a rig",
         default=False,
     )
-    export_compatibility: BoolProperty(
-        name="Export Compatibility with XPlane2Blender (Beta)",
+    import_vrconfig: BoolProperty(
+        name="Import VR Configuration",
         description=(
-            "Beta: configure the imported objects for the XPlane2Blender add-on "
-            "(required to be installed and enabled), so the OBJ can be exported "
-            "again with File > Export > X-Plane Obj: exportable root, layer "
-            "name/textures/cockpit mode, material attributes, and in rig mode "
-            "one dataref with transform keyframes per animated Empty. "
-            "XPlane2Blender writes one texture set per OBJ and one material per "
-            "mesh object, so multi-texture/multi-material OBJs are approximated"
+            "Read the _vrconfig.txt found in the OBJ's folder (or its "
+            "parent folders) into a reference-only collection with one "
+            "camera per VR hotspot. Off: the file is skipped entirely — "
+            "no collection, no xplane_vrconfig_* properties. The "
+            "vrconfig is never exported"
         ),
         default=True,
     )
@@ -4926,58 +5625,25 @@ class IMPORT_SCENE_OT_xplane_obj(Operator, ImportHelper):
         context.window_manager.fileselect_add(self)
         return {"RUNNING_MODAL"}
 
+    show_geometry: BoolProperty(name="Geometry & Materials", default=True, options={"SKIP_SAVE"})
+    show_options: BoolProperty(name="Options", default=True, options={"SKIP_SAVE"})
+
     def draw(self, context):
-        layout = self.layout
-        layout.use_property_split = True
-        layout.use_property_decorate = False
-        col = layout.column(align=True)
-        col.prop(self, "automatic_identification")
-        if self.automatic_identification:
-            # Decided options are hidden, not drawn: a greyed-out row would
-            # show a stale manual value that is not the effective value.
-            # No file parsing in draw(): it runs on every UI redraw and the
-            # filepath may not be selected yet.
-            col.label(text="Automatic identification is on: rig, pose and cockpit layer will be detected from the file. See the report after import.", icon="INFO")
-            col.separator()
-            col.prop(self, "use_textures")
-            col.prop(self, "include_hidden")
-            col.separator()
-            col.prop(self, "export_compatibility")
-            if self.export_compatibility and not _xp2b_available():
-                col.label(text="Enable XPlane2Blender first", icon="ERROR")
-            return
-        col.prop(self, "use_textures")
-        col.prop(self, "include_hidden")
-        col.separator()
-        col.prop(self, "import_animations")
-        if self.import_animations:
-            col.label(text="Rig: frame 0 = native pose (dataref 0), frames 1-100 = dataref preview", icon="INFO")
-        else:
-            col.prop(self, "apply_animation_pose")
-            if self.apply_animation_pose:
-                col.prop(self, "evaluate_keyframes")
-                if self.evaluate_keyframes:
-                    col.prop(self, "animation_value")
-        col.separator()
-        col.prop(self, "export_compatibility")
-        if self.export_compatibility:
-            if not _xp2b_available():
-                col.label(text="Enable XPlane2Blender first", icon="ERROR")
-            elif not self.import_animations:
-                col.label(text="Static export only. Enable rig for datarefs.", icon="INFO")
+        _draw_import_settings(self, aircraft=False)
 
     def execute(self, context):
+        mesh_only = _static_model(self)
         try:
             result = import_file(
                 context,
                 self.filepath,
+                mesh_only=mesh_only,
                 use_textures=self.use_textures,
                 apply_animation_pose=self.apply_animation_pose,
                 include_hidden=self.include_hidden,
                 evaluate_keyframes=self.evaluate_keyframes,
                 animation_value=self.animation_value,
                 import_animations=self.import_animations,
-                export_compatibility=self.export_compatibility,
                 automatic_identification=self.automatic_identification,
             )
         except XPlaneObjError as exc:
@@ -5001,6 +5667,28 @@ class IMPORT_SCENE_OT_xplane_obj(Operator, ImportHelper):
         context.view_layer.objects.active = obj
 
         parsed = result.parsed
+        # 0.14.0: the single-OBJ _vrconfig.txt (reference-only, sibling
+        # collection) — the file is found in the OBJ's folder, the
+        # manipulator blocks resolve against this OBJ's own
+        # manipulators, and there is no .acf CG (zero origin offset).
+        # Never aborts the import.  Off by the import_vrconfig option.
+        vrconfig_info = None
+        if self.import_vrconfig and not mesh_only:
+            vr_path = None
+            try:
+                from . import vrconfig as _vrconfig_mod
+                vr_path = _vrconfig_mod.find_for_obj(self.filepath)
+                if vr_path is not None:
+                    vrconfig_info = _build_vrconfig(
+                        context, vr_path, None,
+                        [(result.object, result.parsed.manipulators)],
+                        True)
+            except Exception as exc:  # noqa: BLE001 - warn-and-continue
+                print(f"[X-Plane OBJ Import] vrconfig step failed: {exc}")
+                vrconfig_info = {"present": True,
+                                 "name": (os.path.basename(vr_path)
+                                          if vr_path else "vrconfig"),
+                                 "unreadable": f"build failed ({exc})"}
         count_text = str(
             result.skipped_indexed_triangles
             and (parsed.emitted_triangles - result.skipped_indexed_triangles)
@@ -5012,7 +5700,10 @@ class IMPORT_SCENE_OT_xplane_obj(Operator, ImportHelper):
         ]
         # 0.8.0: the automatic-identification block goes right after the
         # "Imported ..." line (or the one "off" line in manual mode).
-        lines.extend(_auto_report_lines(result.auto_detection))
+        if mesh_only:
+            lines.append("Static Model: mesh geometry only")
+        else:
+            lines.extend(_auto_report_lines(result.auto_detection))
         if parsed.collect_animations:
             preview_last = obj.get("xplane_animation_preview_last_frame", 100.0)
             lines.append(
@@ -5047,11 +5738,7 @@ class IMPORT_SCENE_OT_xplane_obj(Operator, ImportHelper):
                 if result.emitter_xp2b:
                     lines.append(
                         f"emitters: {result.emitter_count} Particle "
-                        "Emitter(s) (exports via XPlane2Blender); after "
-                        "re-export, run File > Import > Package X-Plane "
-                        "Particle Files to copy the original "
-                        f"'{parsed.particle_system}' (+ textures) next to "
-                        "the re-exported .obj"
+                        "Emitter(s) (exports via XPlane2Blender)"
                     )
                 else:
                     lines.append(
@@ -5079,31 +5766,31 @@ class IMPORT_SCENE_OT_xplane_obj(Operator, ImportHelper):
             if skipped:
                 lines.append(
                     "static import only: " + ", ".join(skipped) +
-                    " — enable 'Import Animations as Rig' to keep them"
+                    " — enable 'Automatic Configuration' to keep them"
                 )
-        if self.export_compatibility:
-            if result.export_compatibility_applied:
-                if parsed.collect_animations:
-                    lines.append(
-                        "XPlane2Blender export compatibility (beta): root/layer/materials "
-                        f"configured with {int(obj.get('xplane_export_datarefs', 0))} "
-                        "animated dataref(s); ready for File > Export > X-Plane Obj"
-                    )
-                else:
-                    lines.append(
-                        "XPlane2Blender export compatibility (beta): root/layer/materials "
-                        "configured (static mesh; enable 'Import Animations as Rig' to keep datarefs)"
-                    )
-            elif not result.export_compatibility_available:
+        # 0.14.0: export compatibility is automatic — no option, no
+        # "requested" wording.  The notice line below says what
+        # happened on this import.
+        if result.export_compatibility_applied:
+            if parsed.collect_animations:
                 lines.append(
-                    "XPlane2Blender export compatibility requested, but XPlane2Blender "
-                    "is not installed/enabled; nothing was configured"
+                    "XPlane2Blender export compatibility (beta): root/layer/materials "
+                    f"configured with {int(obj.get('xplane_export_datarefs', 0))} "
+                    "animated dataref(s); ready for File > Export > X-Plane Obj"
                 )
             else:
                 lines.append(
-                    "XPlane2Blender export compatibility: configuration failed; "
-                    "see the System Console"
+                    "XPlane2Blender export compatibility (beta): root/layer/materials "
+                    "configured (static mesh; enable 'Automatic Configuration' to keep datarefs)"
                 )
+        elif result.export_compatibility_available:
+            lines.append(
+                "XPlane2Blender export compatibility: configuration failed; "
+                "see the System Console"
+            )
+        compat_level, compat_notice = _export_compat_notice()
+        lines.append(compat_notice)
+        lines.extend(_vrconfig_report_lines(vrconfig_info))
         if parsed.lods:
             lines.append("LOD: " + ", ".join(f"{l.near:g}-{l.far:g} m" for l in parsed.lods))
         if parsed.skipped_lod_triangles:
@@ -5133,7 +5820,7 @@ class IMPORT_SCENE_OT_xplane_obj(Operator, ImportHelper):
                 )
         if parsed.skipped_hidden_triangles:
             lines.append(f"hidden (ATTR_draw_disable) triangles skipped: {parsed.skipped_hidden_triangles}")
-        if parsed.hidden_manip_triangles:
+        if parsed.hidden_manip_triangles and parsed.emitted_hidden_triangles:
             lines.append(
                 f"hidden click-spot triangles imported as no-draw "
                 f"(ATTR_draw_disable): {parsed.hidden_manip_triangles}")
@@ -5175,13 +5862,8 @@ class IMPORT_SCENE_OT_xplane_obj(Operator, ImportHelper):
         if parsed.warnings:
             for warning in parsed.warnings[:30]:
                 print("[X-Plane OBJ Import][warning] " + warning)
-        compat_missing = self.export_compatibility and not result.export_compatibility_available
-        compat_failed = (
-            self.export_compatibility and result.export_compatibility_available
-            and not result.export_compatibility_applied
-        )
         if result.missing_textures or result.failed_textures or parsed.unknown_commands \
-                or compat_missing or compat_failed or hidden_warning \
+                or compat_level == "WARNING" or hidden_warning \
                 or _light_warning_lines(obj):
             self.report({"WARNING"}, " | ".join(lines))
         else:
@@ -5266,6 +5948,325 @@ def _build_acf_lights(acf, aircraft_collection):
     return lights
 
 
+# ---------------------------------------------------------------------------
+# _vrconfig.txt (0.13.0, DESIGN-vrconfig.md)
+# ---------------------------------------------------------------------------
+
+_VR_CUBE_VERTS = [(-1, -1, -1), (1, -1, -1), (1, 1, -1), (-1, 1, -1),
+                  (-1, -1, 1), (1, -1, 1), (1, 1, 1), (-1, 1, 1)]
+_VR_CUBE_FACES = [(0, 3, 2, 1), (4, 5, 6, 7), (0, 1, 5, 4),
+                  (1, 2, 6, 5), (2, 3, 7, 6), (3, 0, 4, 7)]
+_VR_BLUE = (0.041, 0.242, 0.578, 1.0)  # #3887c7 in linear RGB
+_VR_LENS = 18.0  # cosmetic: a lens this wide previews a seat roughly
+#                 # the way a VR headset sees it; nothing about it
+#                 # reaches the file.
+
+
+def _vrconfig_aabb_material():
+    """The shared translucent-blue material for hotspot AABB boxes."""
+    mat = bpy.data.materials.get("VR hotspot volume")
+    if mat is not None:
+        return mat
+    mat = bpy.data.materials.new("VR hotspot volume")
+    try:
+        mat.use_nodes = True
+        bsdf = mat.node_tree.nodes.get("Principled BSDF")
+        if bsdf is not None:
+            bsdf.inputs["Base Color"].default_value = (0.22, 0.6, 1.0, 1.0)
+            bsdf.inputs["Alpha"].default_value = 0.15
+    except Exception:
+        pass
+    return mat
+
+
+def _vrconfig_box(collection, name, size, centre, material):
+    """An axis-aligned wire box for one hotspot AABB.
+
+    ``size`` is in X-Plane order (x, y, z); the mesh is built in
+    Blender axes, which swap the last two — X-Plane (x, y, z) is
+    Blender (x, -z, y) — so a hotspot 0.6 m wide and 0.2 m tall is
+    0.6 x 0.6 x 0.2 in the mesh.
+    """
+    sx, sy, sz = size[0], size[2], size[1]
+    hx, hy, hz = (max(sx, 1e-4) / 2.0, max(sy, 1e-4) / 2.0,
+                  max(sz, 1e-4) / 2.0)
+    verts = [(x * hx, y * hy, z * hz) for x, y, z in _VR_CUBE_VERTS]
+    mesh = bpy.data.meshes.new(name)
+    mesh.from_pydata(verts, [], _VR_CUBE_FACES)
+    mesh.update()
+    if material is not None:
+        mesh.materials.append(material)
+    obj = bpy.data.objects.new(name, mesh)
+    obj.location = centre
+    # Solid mode ignores material alpha, so the volume is drawn as a
+    # wireframe there and as a translucent box in a rendered view.
+    obj.display_type = "WIRE"
+    obj.show_in_front = True
+    obj.color = _VR_BLUE
+    collection.objects.link(obj)
+    return obj
+
+
+def _drop_previous_vrconfig(context, name):
+    """Remove a previous import's vrconfig collection (E14).
+
+    Without this, importing the same .acf twice stacks two
+    collections pointing at one file.  Only the cameras/boxes this
+    build creates are removed — they are never shared.
+    """
+    scene_collection = context.scene.collection
+    for child in list(scene_collection.children):
+        if child.name != name:
+            continue
+        for obj in list(child.objects):
+            try:
+                child.objects.unlink(obj)
+                bpy.data.objects.remove(obj)
+            except Exception:
+                pass
+        try:
+            scene_collection.children.unlink(child)
+            bpy.data.collections.remove(child)
+        except Exception:
+            pass
+        return True
+    return False
+
+
+def _build_vrconfig(context, vr_path, cg, manip_sources,
+                    place_by_acf_offsets):
+    """Read the aircraft's ``_vrconfig.txt`` into a reference-only collection.
+
+    0.13.0 (DESIGN-vrconfig.md): preservation is read + store + report
+    only — no write-back, no editing UI, no XP2B changes.  The
+    collection is a *sibling* of the aircraft collection (child of the
+    scene collection), named ``<stem>_vrconfig.txt`` with the blue tag:
+    outside every exportable root, so no CAMERA or box can leak into
+    an exported OBJ, and unaffected by per-file placement.  One CAMERA
+    per hotspot at the eye point (STANDING raised by a 1.70 m eye
+    height — a preview-only convention; the stored ``xplane_vr_xyz``
+    keeps the file's feet position), lens 18; one wire box mesh per
+    parsed AABB.  Manipulator blocks resolve against the manipulators
+    the import already applied, at per-file granularity (the resolved
+    source is the per-OBJ root object).
+
+    0.14.0: ``vr_path`` is the resolved file (``vrconfig.find`` for an
+    .acf, ``vrconfig.find_for_obj`` for a single OBJ) and ``cg`` is the
+    aircraft CG in feet from the .acf — ``None`` on the single-OBJ
+    path, where the CG origin falls back to a zero offset (see
+    ``VrConfig.origin``).
+
+    ``manip_sources`` is a list of ``(root_object, parsed.manipulators)``
+    pairs collected during the .acf loop (a single pair on the
+    single-OBJ path).  Returns a report dict, or None when
+    ``vr_path`` is None (the file is optional per spec — absence is
+    silent, not a warning).  Never raises: any failure is reported in
+    the dict as ``unreadable`` and the import continues without it.
+    """
+    from . import vrconfig
+
+    if vr_path is None:
+        return None
+    stem = os.path.basename(vr_path)
+    try:
+        vr = vrconfig.parse(vr_path)
+    except Exception as exc:  # noqa: BLE001 - warn-and-continue, always
+        return {"present": True, "name": stem,
+                "unreadable": f"could not be read ({exc})"}
+    if not vr.header_valid:
+        return {"present": True, "name": stem,
+                "unreadable": "header is not A / 1100 / VRCONFIG"}
+
+    origin = vr.origin(cg)
+    _drop_previous_vrconfig(context, stem)
+    collection = bpy.data.collections.new(stem)
+    context.scene.collection.children.link(collection)
+    _set_collection_tag(collection, COLLECTION_TAG_VR)
+
+    # Per-file manipulator index: the source label is the root object
+    # name (unique in Blender), so resolve() can tag the root.
+    roots_by_name = {}
+    index_pairs = []
+    for root_obj, manipulators in manip_sources:
+        roots_by_name[root_obj.name] = root_obj
+        for manip in manipulators:
+            index_pairs.append((root_obj.name, manip))
+    index = vrconfig.manip_index(index_pairs)
+    unresolved = vrconfig.resolve(vr, index)
+
+    material = _vrconfig_aabb_material()
+    hotspot_entries = []
+    for hotspot in vr.hotspots:
+        cam_name = hotspot.name or "Hotspot"
+        cam_obj = None
+        box_obj = None
+        if hotspot.xyz is not None:
+            eye_bl = vrconfig.to_bl(vr.hotspot_xyz(hotspot, origin))
+            data = bpy.data.cameras.new(cam_name)
+            data.lens = _VR_LENS
+            data.clip_start = 0.01
+            cam_obj = bpy.data.objects.new(cam_name, data)
+            cam_obj.location = eye_bl
+            forward, _up = vrconfig.view_vectors(
+                hotspot.psi, hotspot.the, hotspot.phi)
+            cam_obj.rotation_mode = "QUATERNION"
+            cam_obj.rotation_quaternion = Vector(
+                vrconfig.to_bl(forward)).to_track_quat("-Z", "Y")
+            collection.objects.link(cam_obj)
+            try:
+                cam_obj["xplane_vr_hotspot"] = hotspot.name
+                cam_obj["xplane_vr_kind"] = hotspot.kind
+                cam_obj["xplane_vr_xyz"] = [float(v) for v in hotspot.xyz]
+                cam_obj["xplane_vr_angles"] = [
+                    float(hotspot.psi), float(hotspot.the), float(hotspot.phi)]
+                if hotspot.aabb is not None:
+                    cam_obj["xplane_vr_aabb"] = [float(v) for v in hotspot.aabb]
+                cam_obj["xplane_vr_block"] = "\n".join(hotspot.lines)
+            except Exception:
+                pass
+        if hotspot.aabb is not None:
+            # The AABB is in aircraft coordinates, like PRESET_XYZ, so
+            # it takes the same origin offset before the axis map.
+            centre_aircraft = tuple(
+                c + o for c, o in zip(hotspot.centre, origin["offset"]))
+            box_obj = _vrconfig_box(
+                collection, f"{cam_name} [AABB]", hotspot.size,
+                vrconfig.to_bl(centre_aircraft), material)
+            try:
+                box_obj["xplane_vr_hotspot"] = hotspot.name
+                box_obj["xplane_vr_aabb"] = [float(v) for v in hotspot.aabb]
+            except Exception:
+                pass
+        hotspot_entries.append({
+            "name": hotspot.name, "kind": hotspot.kind,
+            "xyz": ([float(v) for v in hotspot.xyz]
+                    if hotspot.xyz is not None else None),
+            "aabb": ([float(v) for v in hotspot.aabb]
+                     if hotspot.aabb is not None else None),
+            "angles": [float(hotspot.psi), float(hotspot.the),
+                       float(hotspot.phi)],
+            "camera": cam_obj.name if cam_obj is not None else None,
+            "box": box_obj.name if box_obj is not None else None,
+            "block": "\n".join(hotspot.lines),
+        })
+
+    manip_entries = []
+    for manip in vr.manips:
+        for root_name in manip.sources:
+            root_obj = roots_by_name.get(root_name)
+            if root_obj is None:
+                continue
+            try:
+                tags = json.loads(root_obj.get("xplane_vr_manips", "[]"))
+            except Exception:
+                tags = []
+            tag = manip.type + (f" {manip.a}" if manip.a else "")
+            if tag not in tags:
+                tags.append(tag)
+            try:
+                root_obj["xplane_vr_manips"] = json.dumps(
+                    tags, separators=(",", ":"))
+            except Exception:
+                pass
+        manip_entries.append({
+            "type": manip.type, "a": manip.a, "b": manip.b,
+            "tooltip": manip.tooltip, "action": manip.action,
+            "params": {
+                "deg_per_action": manip.deg_per_action,
+                "switch_threshold": (list(manip.switch_threshold)
+                                     if manip.switch_threshold is not None
+                                     else None),
+                "flags": list(manip.flags),
+                "yoke": manip.yoke, "joystick": manip.joystick,
+            },
+            "objects": list(manip.sources),
+            "block": "\n".join(manip.lines),
+        })
+
+    try:
+        collection["xplane_vrconfig_source"] = os.path.abspath(vr_path)
+        collection["xplane_vrconfig_text"] = vr.text()
+        collection["xplane_vrconfig_origin"] = json.dumps(
+            {"kind": origin["kind"],
+             "offset": [float(v) for v in origin["offset"]],
+             "note": origin["note"]}, separators=(",", ":"))
+        collection["xplane_vrconfig_hotspots"] = json.dumps(
+            hotspot_entries, separators=(",", ":"))
+        collection["xplane_vrconfig_manips"] = json.dumps(
+            manip_entries, separators=(",", ":"))
+        collection["xplane_vrconfig_unresolved"] = json.dumps(
+            [{"type": m.type, "a": m.a, "b": m.b} for m in unresolved],
+            separators=(",", ":"))
+        collection["xplane_vrconfig_unknown"] = json.dumps(
+            [{"line": line_no, "text": text} for line_no, text in vr.unknown],
+            separators=(",", ":"))
+    except Exception:
+        pass
+
+    return {
+        "present": True, "name": stem, "unreadable": None,
+        "hotspots": len(vr.hotspots), "manips": len(vr.manips),
+        "unresolved": [{"type": m.type, "a": m.a, "b": m.b}
+                       for m in unresolved],
+        "warnings": list(vr.warnings),
+        "unknown_count": len(vr.unknown),
+        "origin_kind": origin["kind"],
+        "placement_note": bool(vr.hotspots and not place_by_acf_offsets),
+    }
+
+
+def _vrconfig_report_lines(vrconfig_info):
+    """Report lines for a built vrconfig (0.14.0).
+
+    Shared by the single-OBJ and .acf operators so both reports say
+    the same thing.  Returns [] when no vrconfig was built (option
+    off, or no file found).  The unreadable line is included here;
+    the .acf caller additionally records it in its ``ignored`` list.
+    """
+    if vrconfig_info is None:
+        return []
+    # §4.4).  Absence is silent — the file is optional per spec.
+    if vrconfig_info.get("unreadable"):
+        return [
+            f"WARNING {vrconfig_info['name']} present but could not "
+            f"be read ({vrconfig_info['unreadable']}); continuing "
+            "without it"]
+    lines = []
+    unresolved = vrconfig_info["unresolved"]
+    lines.append(
+        f"{vrconfig_info['name']}: {vrconfig_info['hotspots']} "
+        f"hotspot(s), {vrconfig_info['manips']} manipulator "
+        f"block(s), {len(unresolved)} unresolved, "
+        f"origin {vrconfig_info['origin_kind']} (not exported "
+        "with any OBJ)")
+    if unresolved:
+        shown = "; ".join(
+            f"{u['type']} {u['a'] or ''} {u['b'] or ''}".strip()
+            for u in unresolved[:3])
+        more = (f" and {len(unresolved) - 3} more"
+                if len(unresolved) > 3 else "")
+        lines.append(
+            f"WARNING vrconfig unresolved manipulator(s) "
+            f"({len(unresolved)}): {shown}{more}")
+    if vrconfig_info["warnings"]:
+        shown = "; ".join(vrconfig_info["warnings"][:3])
+        more = (f" and {len(vrconfig_info['warnings']) - 3} more"
+                if len(vrconfig_info["warnings"]) > 3 else "")
+        lines.append(
+            f"vrconfig warnings ({len(vrconfig_info['warnings'])}): "
+            f"{shown}{more}")
+    if vrconfig_info["unknown_count"]:
+        lines.append(
+            f"vrconfig unknown directive(s): "
+            f"{vrconfig_info['unknown_count']} (kept in "
+            "xplane_vrconfig_unknown)")
+    if vrconfig_info["placement_note"]:
+        lines.append(
+            "vrconfig hotspots are in the aircraft frame; turn "
+            "on Place objects by .acf offsets to line them up")
+    return lines
+
+
 class IMPORT_SCENE_OT_xplane_acf(Operator, ImportHelper):
     """Import a whole X-Plane aircraft (.acf) with all its attached OBJs"""
 
@@ -5277,15 +6278,8 @@ class IMPORT_SCENE_OT_xplane_acf(Operator, ImportHelper):
     filter_glob: StringProperty(default="*.acf", options={"HIDDEN"})
 
     automatic_identification: BoolProperty(
-        name="Automatic identification",
-        description=(
-            "Detect the import settings from each OBJ file itself: rig mode when "
-            "it has keyframed animation, hide/show rules, manipulators, lights "
-            "or light levels; cockpit layer when it has cockpit content, a "
-            "cockpit/panel filename, or an .acf slot with the cockpit bits "
-            "(11/12); native pose (frame 0 = dataref 0) in rig mode, parked "
-            "pose otherwise. Turn off to set every option manually, as in 0.7.0."
-        ),
+        name="Automatic Configuration",
+        description="Detect rig, pose and cockpit settings per OBJ. Turn off to choose Static Model",
         default=True,
     )
     use_textures: BoolProperty(
@@ -5302,17 +6296,13 @@ class IMPORT_SCENE_OT_xplane_acf(Operator, ImportHelper):
         default=False,
     )
     import_animations: BoolProperty(
+        options={"SKIP_SAVE"},
         name="Import Animations as Rig (Beta)",
-        description=(
-            "Beta: keep keyframed ANIM_rotate/ANIM_trans blocks as a compact rig "
-            "of animated Empties with Actions instead of flattening a static pose. "
-            "Frame 0 is the native pose (every keyed block at dataref 0, "
-            "as written in the OBJ, with no parked / gear ground-pose correction); "
-            "frames 1-100 sweep the datarefs across their keyed ranges"
-        ),
+        description="Static Model imports meshes without animation or helpers. Uncheck Static Model to force a rig",
         default=False,
     )
     apply_animation_pose: BoolProperty(
+        options={"HIDDEN", "SKIP_SAVE"},
         name="Apply Static Animation Placement",
         description=(
             "Default import only (ignored when 'Import Animations as Rig' is on): "
@@ -5323,6 +6313,7 @@ class IMPORT_SCENE_OT_xplane_acf(Operator, ImportHelper):
         default=True,
     )
     evaluate_keyframes: BoolProperty(
+        options={"HIDDEN", "SKIP_SAVE"},
         name="Evaluate Keyframed Animations",
         description=(
             "Default import only (ignored when 'Import Animations as Rig' is on). "
@@ -5332,6 +6323,7 @@ class IMPORT_SCENE_OT_xplane_acf(Operator, ImportHelper):
         default=False,
     )
     animation_value: FloatProperty(
+        options={"HIDDEN", "SKIP_SAVE"},
         name="Keyframe Dataref Value",
         description=(
             "Default import only (ignored when 'Import Animations as Rig' is on): "
@@ -5339,33 +6331,34 @@ class IMPORT_SCENE_OT_xplane_acf(Operator, ImportHelper):
         ),
         default=0.0,
     )
-    export_compatibility: BoolProperty(
-        name="Export Compatibility with XPlane2Blender (Beta)",
+    import_vrconfig: BoolProperty(
+        name="Import VR Configuration",
         description=(
-            "Beta: configure the imported objects for the XPlane2Blender add-on "
-            "(required to be installed and enabled), so each OBJ can be exported "
-            "again with File > Export > X-Plane Obj"
+            "Read the aircraft's _vrconfig.txt (next to the .acf) into a "
+            "reference-only collection with one camera per VR hotspot. "
+            "Off: the file is skipped entirely — no collection, no "
+            "xplane_vrconfig_* properties. The vrconfig is never exported"
         ),
         default=True,
     )
     place_by_acf_offsets: BoolProperty(
-        name="Place objects by .acf offsets",
+        name="Apply ACF Placement",
         description=(
             "Move each object by its .acf reference-point offset (feet, "
             "aircraft axes) so the aircraft lines up as in X-Plane. "
-            "Display only: verified with XPlane2Blender 4.5.0 that the "
-            "offset does not change the exported OBJ (it cancels in the "
-            "exporter's bake matrix), so clearing it before export is "
-            "optional — it only restores the OBJ-origin layout"
+            "Display only. The offset cancels during XPlane2Blender export"
         ),
         default=True,
     )
-    include_wreckage: BoolProperty(
-        name="Include wreckage objects",
+    include_unreferenced: BoolProperty(
+        name="Include Unreferenced Objects",
         description=(
-            "Import wreckage objects (drawn only when the aircraft is "
-            "destroyed) into the excluded 'Wreckage' collection. Off: they "
-            "are skipped with a report line"
+            "Also import *.obj files found in the aircraft folder that no "
+            ".acf slot references (e.g. the F-14's F-14D_hud_image.obj, a "
+            "legacy HUD quad X-Plane 12 never loads but which still ships "
+            "in the aircraft folder). They are imported as normal objects "
+            "and reported separately, so the re-exported aircraft is "
+            "complete. Off: they are skipped with a report line"
         ),
         default=True,
     )
@@ -5374,37 +6367,14 @@ class IMPORT_SCENE_OT_xplane_acf(Operator, ImportHelper):
         context.window_manager.fileselect_add(self)
         return {"RUNNING_MODAL"}
 
+    show_geometry: BoolProperty(name="Geometry & Materials", default=True, options={"SKIP_SAVE"})
+    show_options: BoolProperty(name="Options", default=True, options={"SKIP_SAVE"})
+
     def draw(self, context):
-        layout = self.layout
-        layout.use_property_split = True
-        layout.use_property_decorate = False
-        col = layout.column(align=True)
-        col.prop(self, "automatic_identification")
-        if self.automatic_identification:
-            col.label(text="Automatic identification is on: rig, pose and cockpit layer will be detected from each file. See the report after import.", icon="INFO")
-        else:
-            col.prop(self, "import_animations")
-            if self.import_animations:
-                col.label(text="Rig: frame 0 = native pose (dataref 0), frames 1-100 = dataref preview", icon="INFO")
-            else:
-                col.prop(self, "apply_animation_pose")
-                if self.apply_animation_pose:
-                    col.prop(self, "evaluate_keyframes")
-                    if self.evaluate_keyframes:
-                        col.prop(self, "animation_value")
-        col.separator()
-        col.prop(self, "use_textures")
-        col.prop(self, "include_hidden")
-        col.prop(self, "export_compatibility")
-        if self.export_compatibility and not _xp2b_available():
-            col.label(text="Enable XPlane2Blender first", icon="ERROR")
-        col.separator()
-        col.prop(self, "place_by_acf_offsets")
-        if self.place_by_acf_offsets:
-            col.label(text="Placement is display-only (verified: it does not change the XPlane2Blender 4.5.0 export)", icon="INFO")
-        col.prop(self, "include_wreckage")
+        _draw_import_settings(self, aircraft=True)
 
     def execute(self, context):
+        mesh_only = _static_model(self)
         try:
             acf = parse_acf(self.filepath)
         except XPlaneObjError as exc:
@@ -5415,7 +6385,21 @@ class IMPORT_SCENE_OT_xplane_acf(Operator, ImportHelper):
             raise
         unique = acf.unique_slots
         acf_name = os.path.basename(self.filepath)
-        if not unique:
+        # 0.14.1 (FIX-B): unreferenced OBJs in the aircraft folder
+        # (parse_acf.unreferenced) are imported as synthetic slots
+        # (slot -1: no .acf placement, no flags) so the roundtrip is
+        # complete; they are reported separately below.
+        work_slots = list(unique)
+        orphan_imported: List[str] = []
+        if self.include_unreferenced and acf.unreferenced:
+            aircraft_dir = os.path.dirname(acf.path)
+            for orphan_path in acf.unreferenced:
+                work_slots.append(AcfSlot(
+                    slot=-1,
+                    raw_path=os.path.relpath(orphan_path, aircraft_dir),
+                    resolved_path=orphan_path,
+                ))
+        if not work_slots:
             detail = ""
             if acf.missing:
                 detail = f" ({len(acf.missing)} missing: " + ", ".join(acf.missing[:4]) + ")"
@@ -5448,36 +6432,31 @@ class IMPORT_SCENE_OT_xplane_acf(Operator, ImportHelper):
         total_manip_parsed = 0
         total_manip_applied = 0
         hidden_manip_files: List[str] = []
+        # 0.13.0: per-file manipulator sources for the _vrconfig.txt
+        # resolve (root object + parsed manipulators, import order).
+        vrconfig_manip_sources = []
         # 0.10.0: parser warnings per file (ERROR-HUNT #4 — the .acf
         # report never showed them).
         parser_warnings: List[str] = []
         total_parser_warnings = 0
         skipped_wreckage = 0
-        wreckage_count = 0
+        skipped_static = []
         prefill_count = 0
         total_triangles = 0
         hide_dataref_count = 0
         rotation_warn = False
-        wreckage_collection = None
         prefill_collection = None
         try:
-            for index, slot in enumerate(unique):
+            for index, slot in enumerate(work_slots):
                 slots = acf.slots_for_path(slot.resolved_path)
                 flags = acf.combined_flags(slot.resolved_path)
                 is_wreckage = bool(flags & ACF_FLAG_WRECKAGE)
                 is_prefill = bool(flags & ACF_FLAG_PREFILL)
                 is_cockpit = bool(flags & ACF_COCKPIT_BITS)
-                if is_wreckage and not self.include_wreckage:
+                if is_wreckage:
                     skipped_wreckage += 1
                     continue
-                if is_wreckage:
-                    if wreckage_collection is None:
-                        wreckage_collection = _get_or_create_child(
-                            aircraft_collection, "Wreckage")
-                        _set_collection_tag(
-                            wreckage_collection, COLLECTION_TAG_WRECKAGE)
-                    obj_parent = wreckage_collection
-                elif is_prefill:
+                if is_prefill:
                     if prefill_collection is None:
                         prefill_collection = _get_or_create_child(
                             aircraft_collection, "Prefill")
@@ -5490,6 +6469,9 @@ class IMPORT_SCENE_OT_xplane_acf(Operator, ImportHelper):
                     os.path.basename(slot.resolved_path), obj_parent)
                 obj_collection["xplane_acf_source"] = acf_name
                 obj_collection["xplane_acf_slot"] = int(slot.slot)
+                if slot.slot < 0:
+                    # 0.14.1 (FIX-B): unreferenced file, no .acf slot.
+                    obj_collection["xplane_acf_unreferenced"] = True
                 obj_collection["xplane_acf_flags"] = int(flags)
                 obj_collection["xplane_acf_slots"] = json.dumps(
                     [s.slot for s in slots], separators=(",", ":"))
@@ -5499,8 +6481,6 @@ class IMPORT_SCENE_OT_xplane_acf(Operator, ImportHelper):
                     hide_dataref_count += 1
                 if is_cockpit:
                     _set_collection_tag(obj_collection, COLLECTION_TAG_COCKPIT)
-                elif is_wreckage:
-                    _set_collection_tag(obj_collection, COLLECTION_TAG_WRECKAGE)
                 elif is_prefill:
                     _set_collection_tag(obj_collection, COLLECTION_TAG_PREFILL)
                 def _progress(frac, _index=index):
@@ -5508,28 +6488,32 @@ class IMPORT_SCENE_OT_xplane_acf(Operator, ImportHelper):
                     try:
                         wm.progress_update(int(
                             (_index + max(0.0, min(1.0, frac)))
-                            / len(unique) * 1000))
+                            / len(work_slots) * 1000))
                     except Exception:
                         pass
 
                 try:
-                    print(f"[X-Plane .acf import] {index + 1}/{len(unique)}: "
+                    print(f"[X-Plane .acf import] {index + 1}/{len(work_slots)}: "
                           f"slot {slot.slot} {os.path.basename(slot.resolved_path)}")
                     result = import_file(
                         context,
                         slot.resolved_path,
+                        mesh_only=mesh_only,
                         use_textures=self.use_textures,
                         apply_animation_pose=self.apply_animation_pose,
                         include_hidden=self.include_hidden,
                         evaluate_keyframes=self.evaluate_keyframes,
                         animation_value=self.animation_value,
                         import_animations=self.import_animations,
-                        export_compatibility=self.export_compatibility,
                         automatic_identification=self.automatic_identification,
                         acf_flags=flags,
                         target_collection=obj_collection,
                         progress=_progress,
                     )
+                except _NoStaticMesh:
+                    skipped_static.append(os.path.basename(slot.resolved_path))
+                    bpy.data.collections.remove(obj_collection)
+                    continue
                 except Exception as exc:
                     # One object's failure must not abort the aircraft:
                     # warn, remove the empty collection, continue.
@@ -5538,7 +6522,7 @@ class IMPORT_SCENE_OT_xplane_acf(Operator, ImportHelper):
                     # instead of failing — the retry only fires when a
                     # hidden-enabled re-parse finds importable triangles.
                     retried = False
-                    if (isinstance(exc, XPlaneObjError)
+                    if (not mesh_only and isinstance(exc, XPlaneObjError)
                             and "no importable triangles" in str(exc)
                             and not self.include_hidden):
                         try:
@@ -5555,13 +6539,13 @@ class IMPORT_SCENE_OT_xplane_acf(Operator, ImportHelper):
                                 result = import_file(
                                     context,
                                     slot.resolved_path,
+                                    mesh_only=mesh_only,
                                     use_textures=self.use_textures,
                                     apply_animation_pose=self.apply_animation_pose,
                                     include_hidden=True,
                                     evaluate_keyframes=self.evaluate_keyframes,
                                     animation_value=self.animation_value,
                                     import_animations=self.import_animations,
-                                    export_compatibility=self.export_compatibility,
                                     automatic_identification=self.automatic_identification,
                                     acf_flags=flags,
                                     target_collection=obj_collection,
@@ -5588,6 +6572,10 @@ class IMPORT_SCENE_OT_xplane_acf(Operator, ImportHelper):
                             pass
                         continue
                 imported += 1
+                # 0.13.0: keep the per-file manipulator source for the
+                # _vrconfig.txt resolve (built after the lights step).
+                vrconfig_manip_sources.append(
+                    (result.object, result.parsed.manipulators))
                 # 0.11.0 (A12): the single-OBJ retry already ran inside
                 # import_file; surface it here with the distinct
                 # message so the .acf report names the slot.
@@ -5657,19 +6645,26 @@ class IMPORT_SCENE_OT_xplane_acf(Operator, ImportHelper):
                         emitter_files.append(
                             f"{os.path.basename(slot.resolved_path)} "
                             f"({result.emitter_count} emitter marker(s))")
-                if is_wreckage:
-                    wreckage_count += 1
                 if is_prefill:
                     prefill_count += 1
-                if self.place_by_acf_offsets:
+                    # 0.14.1 (FIX-B): the Prefill collection stays in
+                    # the view layer now (excluding it drops the file
+                    # from the export); show its meshes as wireframe
+                    # so the mask does not hide the cockpit.
+                    _set_wireframe_display(result.object)
+                if slot.slot < 0:
+                    orphan_imported.append(
+                        os.path.basename(slot.resolved_path))
+                if self.place_by_acf_offsets and slot.slot >= 0:
                     # The kept (lowest) slot's offset; duplicate slots of
                     # the same file share it in practice (C172: all zero).
+                    # Synthetic (unreferenced) slots have no offset.
                     if _apply_acf_placement(result.object, slot):
                         result.object["xplane_acf_source"] = acf_name
                         if slot.rotation != (0.0, 0.0, 0.0):
                             rotation_warn = True
                 try:
-                    wm.progress_update(int((index + 1) / len(unique) * 1000))
+                    wm.progress_update(int((index + 1) / len(work_slots) * 1000))
                 except Exception:
                     pass
         finally:
@@ -5679,21 +6674,46 @@ class IMPORT_SCENE_OT_xplane_acf(Operator, ImportHelper):
                 pass
 
         # 0.8.1: aircraft-level _lite lights (reference-only).
-        acf_lights = _build_acf_lights(acf, aircraft_collection)
+        acf_lights = [] if mesh_only else _build_acf_lights(acf, aircraft_collection)
 
-        # Wreckage / Prefill are excluded from the view layer by default.
-        if wreckage_collection is not None:
-            _exclude_collection_from_view_layer(
-                context.view_layer, wreckage_collection)
-        if prefill_collection is not None:
-            _exclude_collection_from_view_layer(
-                context.view_layer, prefill_collection)
+        # 0.13.0: the aircraft's _vrconfig.txt (reference-only, sibling
+        # collection) — built last, after all objects are in, so the
+        # manip blocks can resolve.  Never aborts the .acf import.
+        # 0.14.0: gated on the import_vrconfig option (default on).
+        vrconfig_info = None
+        if self.import_vrconfig and not mesh_only:
+            try:
+                from . import vrconfig as _vrconfig_mod
+                vrconfig_info = _build_vrconfig(
+                    context, _vrconfig_mod.find(acf.path), acf.cg,
+                    vrconfig_manip_sources, self.place_by_acf_offsets)
+            except Exception as exc:  # noqa: BLE001 - warn-and-continue
+                print(f"[X-Plane .acf import] vrconfig step failed: {exc}")
+                vrconfig_info = {"present": True,
+                                 "name": aircraft_stem + "_vrconfig.txt",
+                                 "unreadable": f"build failed ({exc})"}
 
-        lines = [
-            f"Imported {imported} of {len(acf.slots)} object(s) from {acf_name} "
-            f"({len(unique)} unique file(s)), {total_triangles} triangles, "
-            f"{imported} OBJ collection(s)",
-        ]
+
+        unique_note = f"{len(unique)} unique file(s)"
+        if orphan_imported:
+            lines = [
+                f"Imported {imported} object(s) from {acf_name} "
+                f"({len(unique)} unique slot file(s) + "
+                f"{len(orphan_imported)} unreferenced), "
+                f"{total_triangles} triangles, "
+                f"{imported} OBJ collection(s)",
+            ]
+        else:
+            lines = [
+                f"Imported {imported} of {len(acf.slots)} object(s) from {acf_name} "
+                f"({unique_note}), {total_triangles} triangles, "
+                f"{imported} OBJ collection(s)",
+            ]
+        if mesh_only:
+            lines.append("Static Model: mesh geometry only")
+            if skipped_static:
+                lines.append(f"Skipped {len(skipped_static)} OBJ(s) without requested mesh geometry: "
+                             + ", ".join(skipped_static))
         if len(acf.slots) != len(unique):
             lines.append(
                 f"{len(acf.slots) - len(unique)} duplicate slot(s) share a file; "
@@ -5707,6 +6727,23 @@ class IMPORT_SCENE_OT_xplane_acf(Operator, ImportHelper):
             shown = "; ".join(failed[:4])
             more = (f" and {len(failed) - 4} more" if len(failed) > 4 else "")
             lines.append(f"failed ({len(failed)}): {shown}{more}")
+        if orphan_imported:
+            shown = ", ".join(orphan_imported[:4])
+            more = (f" and {len(orphan_imported) - 4} more"
+                    if len(orphan_imported) > 4 else "")
+            lines.append(
+                f"{len(orphan_imported)} unreferenced OBJ(s) in the "
+                "aircraft folder (not listed in the .acf), imported "
+                f"anyway: {shown}{more}")
+        if not self.include_unreferenced and acf.unreferenced:
+            shown = ", ".join(
+                os.path.basename(p) for p in acf.unreferenced[:4])
+            more = (f" and {len(acf.unreferenced) - 4} more"
+                    if len(acf.unreferenced) > 4 else "")
+            lines.append(
+                f"{len(acf.unreferenced)} unreferenced OBJ(s) in the "
+                "aircraft folder skipped ('Include unreferenced "
+                f"objects' off): {shown}{more}")
         if hidden_retried:
             shown = "; ".join(hidden_retried[:4])
             more = (f" and {len(hidden_retried) - 4} more"
@@ -5759,38 +6796,31 @@ class IMPORT_SCENE_OT_xplane_acf(Operator, ImportHelper):
                 "no geometry, emitters (Particle Emitter, exports via "
                 "XPlane2Blender) "
                 f"({len(emitter_xp2b_files)}): "
-                + "; ".join(emitter_xp2b_files)
-                + " (after re-export, run File > Import > Package "
-                "X-Plane Particle Files to copy the original .pss + "
-                ".png next to the re-exported .obj)")
+                + "; ".join(emitter_xp2b_files))
         if acf_lights:
             lines.append(
                 f"{len(acf_lights)} _lite light(s) imported as reference-only "
                 "Blender lights in the 'ACF Lights' collection (not exported "
                 "with any OBJ)")
-        elif acf.lights:
+        elif acf.lights and not mesh_only:
             lines.append(
                 f"{len(acf.lights)} _lite light(s) found but none imported")
-        if wreckage_count:
-            lines.append(
-                f"{wreckage_count} wreckage object(s) in the excluded 'Wreckage' "
-                "collection (not exported until the collection is re-enabled)")
         if skipped_wreckage:
-            lines.append(
-                f"{skipped_wreckage} wreckage object(s) skipped "
-                "('Include wreckage objects' off)")
+            lines.append(f"{skipped_wreckage} wreckage object(s) skipped")
         if prefill_count:
             lines.append(
-                f"{prefill_count} prefill object(s) in the excluded 'Prefill' "
-                "collection (not exported until the collection is re-enabled)")
+                f"{prefill_count} prefill object(s) in the 'Prefill' "
+                "collection (shown as wireframe so the cockpit stays "
+                "visible; exported normally)")
         if hide_dataref_count:
             lines.append(
                 f"{hide_dataref_count} object(s) carry an _obj_hide_dataref "
                 "(recorded on the OBJ collection; imported visible)")
         lines.append(
+            "placement on: offsets applied to mesh roots" if mesh_only and self.place_by_acf_offsets else
             "placement on: offsets applied to the header Empties "
-            "(display only; verified not to change the XPlane2Blender "
-            "4.5.0 export)"
+            "(display only; the placement offset is subtracted before "
+            "export, so placed and cleared exports are identical)"
             if self.place_by_acf_offsets else
             "placement off: objects at their OBJ origins")
         if rotation_warn:
@@ -5807,11 +6837,14 @@ class IMPORT_SCENE_OT_xplane_acf(Operator, ImportHelper):
             ignored.append("PANEL_3D")
         if acf.has_panel_2d:
             ignored.append("PANEL_2D")
-        vrconfig = os.path.join(
-            os.path.dirname(os.path.abspath(self.filepath)),
-            aircraft_stem + "_vrconfig.txt")
-        if os.path.isfile(vrconfig):
-            ignored.append("vrconfig")
+        # 0.13.0: _vrconfig.txt is read, not ignored (DESIGN-vrconfig.md
+        if vrconfig_info is not None and vrconfig_info.get("unreadable"):
+            ignored.append("vrconfig (unreadable)")
+        lines.extend(_vrconfig_report_lines(vrconfig_info))
+        # 0.14.0: export compatibility is automatic — one notice line
+        # per import, with the detected XP2B version when present.
+        compat_level, compat_notice = _export_compat_notice()
+        lines.append(compat_notice)
         lines.append(
             "ignored (no OBJ equivalent): " + ", ".join(ignored)
             if ignored else "ignored (no OBJ equivalent): nothing")
@@ -5821,7 +6854,7 @@ class IMPORT_SCENE_OT_xplane_acf(Operator, ImportHelper):
         if acf.warnings:
             for warning in acf.warnings:
                 print("[X-Plane .acf import][warning] " + warning)
-        if acf.missing or failed:
+        if acf.missing or failed or compat_level == "WARNING":
             self.report({"WARNING"}, " | ".join(lines))
         else:
             self.report({"INFO"}, " | ".join(lines[:1]))
@@ -5831,11 +6864,6 @@ class IMPORT_SCENE_OT_xplane_acf(Operator, ImportHelper):
 def _menu_func_import(self, context):
     self.layout.operator(IMPORT_SCENE_OT_xplane_obj.bl_idname, text="X-Plane OBJ (.obj)")
     self.layout.operator(IMPORT_SCENE_OT_xplane_acf.bl_idname, text="X-Plane Aircraft (.acf)")
-    self.layout.separator()
-    self.layout.operator(IMPORT_SCENE_OT_xplane_package_particles.bl_idname,
-                         text="Package X-Plane Particle Files (.pss/.png)")
-    self.layout.operator(IMPORT_SCENE_OT_xplane_package_decals.bl_idname,
-                         text="Package X-Plane Decal Files (.dcl)")
 
 
 class IMPORT_SCENE_OT_xplane_package_particles(Operator, ImportHelper):
@@ -5859,7 +6887,7 @@ class IMPORT_SCENE_OT_xplane_package_particles(Operator, ImportHelper):
 
     bl_idname = "import_scene.xplane_package_particles"
     bl_label = "Package X-Plane Particle Files (.pss/.png)"
-    bl_options = {"REGISTER", "UNDO"}
+    bl_options = {"INTERNAL", "UNDO"}
 
     filename_ext = ".obj"
     filter_glob: StringProperty(default="*.obj", options={"HIDDEN"})
@@ -6005,7 +7033,7 @@ class IMPORT_SCENE_OT_xplane_package_decals(Operator, ImportHelper):
 
     bl_idname = "import_scene.xplane_package_decals"
     bl_label = "Package X-Plane Decal Files (.dcl)"
-    bl_options = {"REGISTER", "UNDO"}
+    bl_options = {"INTERNAL", "UNDO"}
 
     filename_ext = ".obj"
     filter_glob: StringProperty(default="*.obj", options={"HIDDEN"})

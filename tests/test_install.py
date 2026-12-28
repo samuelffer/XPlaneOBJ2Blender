@@ -94,16 +94,52 @@ class _FakeMenu:
 
 fake = _FakeMenu()
 bi._menu_func_import(fake, None)
-# 0.9.0: the standalone Clear Placement operator is gone from the menu
-# (placement is a checkbox in the .acf dialog); only the two import
-# operators remain, plus the 0.11.0 particle-packaging operator after
-# a separator.
 if fake.layout.calls != [("import_scene.xplane_obj", "X-Plane OBJ (.obj)"),
-                         ("import_scene.xplane_acf", "X-Plane Aircraft (.acf)"),
-                         ("separator", None),
-                         ("import_scene.xplane_package_particles",
-                          "Package X-Plane Particle Files (.pss/.png)")]:
+                         ("import_scene.xplane_acf", "X-Plane Aircraft (.acf)")]:
     fail(f"unexpected import menu entry: {fake.layout.calls}")
+
+# Check the installed operator labels and conditional layout in both dialogs.
+from types import SimpleNamespace
+
+
+class _SettingsLayout:
+    def __init__(self):
+        self.fields = []
+
+    def column(self, **kwargs):
+        return self
+
+    def box(self):
+        return self
+
+    def prop(self, operator, key, **kwargs):
+        if key == "import_animations":
+            assert kwargs.get("invert_checkbox") and kwargs.get("text") == "Static Model"
+        self.fields.append(key)
+
+
+for aircraft, op in ((False, bpy.ops.import_scene.xplane_obj),
+                     (True, bpy.ops.import_scene.xplane_acf)):
+    props = op.get_rna_type().properties
+    assert props["automatic_identification"].name == "Automatic Configuration"
+    assert props["import_vrconfig"].name == "Import VR Configuration"
+    assert "include_wreckage" not in props
+    if aircraft:
+        assert props["include_unreferenced"].default
+    for auto, expanded, rig in ((True, True, False), (False, True, False), (False, True, True), (True, False, False)):
+        layout = _SettingsLayout()
+        settings = SimpleNamespace(layout=layout, automatic_identification=auto,
+                                   show_geometry=expanded, show_options=expanded,
+                                   import_animations=rig, apply_animation_pose=True,
+                                   evaluate_keyframes=True)
+        bi._draw_import_settings(settings, aircraft=aircraft)
+        assert all(key in props for key in layout.fields)
+        assert not {"animation_value", "evaluate_keyframes", "apply_animation_pose"}.intersection(layout.fields)
+        assert ("import_animations" in layout.fields) == (not auto)
+        assert ("use_textures" in layout.fields) == expanded
+        assert ("import_vrconfig" in layout.fields) == (expanded and (auto or rig))
+        assert ("include_unreferenced" in layout.fields) == (aircraft and expanded)
+        assert ("place_by_acf_offsets" in layout.fields) == (aircraft and expanded)
 
 # Import a real model through the freshly installed add-on (manual static
 # mode, as in 0.7.0 — the operator default is automatic identification).
@@ -159,6 +195,21 @@ if auto_obj is None or not auto_obj.get("xplane_auto_identification"):
 print("  auto import:", auto_obj.name,
       "rig" if auto_obj.get("xplane_auto_rig") else "static",
       "cockpit" if auto_obj.get("xplane_auto_cockpit") else "aircraft")
+
+# Check the packaged panel in a clean profile without XP2B.
+controller = importlib.import_module(addon.__name__ + ".controller")
+assert bpy.types.XPLANE_PT_dataref_controller.bl_category == "X-Plane"
+groups = controller._groups(bpy.context.scene)
+assert groups
+for group in groups:
+    bpy.ops.xplane_obj.preview_group(group=group)
+sliders = bpy.context.window_manager.xplane_obj_sliders
+assert len(sliders) == sum(map(len, groups.values()))
+sliders[0].position = 50
+assert controller._original and sliders[0].position == 50
+bpy.ops.xplane_obj.preview_reset()
+assert not controller._original and sliders[0].position == 0
+print("CONTROLLER INSTALL PASS", len(sliders))
 
 print("INSTALL-CHECK OK mode=%s module=%s file=%s" % (mode, module_name, addon_file))
 print("  imported", obj.name, "polygons", len(obj.data.polygons), "materials",

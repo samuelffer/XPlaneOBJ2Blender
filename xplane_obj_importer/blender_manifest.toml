@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "xplane_obj_importer"
-version = "0.12.2"
+version = "1.0.0"
 name = "X-Plane OBJ Importer (OBJ8)"
 tagline = "Import X-Plane OBJ8 models with textures and posed parts"
 maintainer = "X-Plane OBJ Importer contributors"
