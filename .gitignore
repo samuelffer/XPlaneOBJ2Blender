@@ -1,16 +1,13 @@
-# Artefatos de verificação: revisões, saídas de roundtrip, prints e
-# relatórios. Ficam só na máquina local; ver test/README.md.
+# Local verification artifacts
 test/
+sample_output/
+TODO.md
 
-# Python / Blender
+# Python and Blender caches
 __pycache__/
 *.pyc
 *.blend1
 *.blend2
 
-# Pacotes gerados (manter só os ZIPs de referência que você escolher
-# versionar; por padrão, nenhum ZIP gerado entra no Git)
+# Generated release packages
 Zips/
-
-sample_output/
-TODO.md

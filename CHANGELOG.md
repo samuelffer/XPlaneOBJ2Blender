@@ -1,224 +1,127 @@
-# Histórico de versões do X-Plane OBJ Importer
+# X-Plane OBJ Importer changelog
 
-O guia de uso atual está no [README](README.md). As versões anteriores descrevem o comportamento da época.
+See the [README](README.md) for installation and usage. Historical entries describe the behavior of each version.
 
-## 1.0.0 — Compatibilidade com Blender 3.6 a 4.5
+## 1.0.0
 
-Versão preparada para o primeiro lançamento público como **1.0.0**. A base de testes 0.17.0 foi renumerada sem alterações funcionais no importador. As matrizes de Linux e Windows mantêm o identificador dos testes originais. Os resultados detalhados abaixo são da VM Ubuntu.
-
-- **Slotted Actions no 4.4/4.5 (B1):** novo `xplane_obj_importer/compat.py` — `new_action` cria o slot explicitamente (`id_type="OBJECT"`, nome do objeto), vincula `animation_data.action_slot` e escreve as F-curves via channelbag do slot; se o channelbag falhar, cai para o proxy legado com o slot já vinculado. Sem isso o rig importado não animava no 4.4/4.5 (falha silenciosa medida nas sondas). Em < 4.4 o caminho legado é usado sem alteração.
-- **Instalação no 3.6 (B2):** `bl_info` agora declara `"blender": (3, 6, 0)` e versão `(1, 0, 0)`.
-- **Normais customizadas no 3.6/4.0 (B3):** `compat.set_custom_normals` liga `use_auto_smooth` quando a instância o tem, nos dois pontos de `normals_split_custom_set`; sem isso as normais importadas eram ignoradas no 3.6/4.0 e o re-export divergia.
-- **Manifesto sincronizado (B4):** `blender_manifest.toml` marca `version = "1.0.0"` (`blender_version_min = "4.2.0"` já estava correto); o build do pacote Extension passa no `check_manifest`.
-- **ShaderNodeMix (A1):** o nó `ShaderNodeMixRGB` (legado desde 4.0) foi substituído por `ShaderNodeMix` RGBA/MULTIPLY via `compat.new_mix_rgb`, com sockets localizados por `identifier` (fallback no índice medido).
-- **Empacotamento (A2):** `tools/build_zips.py` inclui `compat.py` nos dois pacotes; o Legacy serve 3.6/4.0/4.1 e o Extension 4.2+.
-- **Shim central (A3):** `compat.py` concentra todas as decisões de versão (`IS_42_PLUS`, `HAS_SLOTTED_ACTIONS`, `HAS_AUTO_SMOOTH`); nenhum `bpy.app.version` resta fora dele.
-- **Energia de luzes (A4):** medida, sem mudança — energia padrão Point/Spot é 10.0 em todas as versões e o XP2B restaura os tokens RGBA originais verbatim na exportação; o round-trip não diverge entre versões.
-- **`LICENSE` restaurado** na raiz (GPL-3.0, sha256 `3972dc97…`, idêntico ao do ZIP 0.16.0).
-- **Resultados medidos por versão (todas iguais):** parser 220/220, integração 87/87, roundtrip 115/115, VR 14/14, controller 3x PASS, Static Model 3x PASS, HUD/Prefill 2/2, NML 7/7, pintura de invisíveis 4/4, guarda estrutural XP2B 4/4, instalação limpa OK, modo sem XP2B 4/4. Aeronaves reais idênticas nas 7 versões: SF-50 (306 malhas / 116.929 tris / 156 empties / 156 actions), C172SP (688 / 207.442 / 319 / 319), B737-800 (1.257 / 836.377 / 1.110 / 1.110), F-14D (298 / 238.836 / 178 / 178). Geometria (posições VT) bit-idêntica nas 7 versões; as exportações do controller diferem só em normais (<= 5,8e-4 abs.) e no cabeçalho.
-- **Correção de harness (só testes, sem tocar o importador):** os testes usavam os nomes de sockets do Principled do 4.x (`"Emission Color"`, `"Specular IOR Level"`), que no 3.6 se chamam `"Emission"` e `"Specular"` — helper `bsdf_input` em `tests/test_blender_import.py` (4 usos) e `tools/extra-tests/test_nml_014.py` (5 usos); 3.6.23 passou de integração 85/87 e NML 2/7 para 87/87 e 7/7.
-- **Blender 5.x fora do escopo.** Blender 2.80–3.5 só mapeados, sem promessa de suporte.
+- Added compatibility with Blender 3.6 through 4.5, with Legacy and Extension packages.
+- Fixed silent animation failures in Blender 4.4 and 4.5 by explicitly creating and binding Action Slots.
+- Enabled custom split normals on Blender 3.6 and 4.0.
+- Adapted material mixing to the available shader node API.
+- Centralized Blender API compatibility in compat.py.
+- Verified the official XPlane2Blender 4.4.0-rc-1 exporter on Blender 3.6.23, 4.0.2, 4.1.1, 4.2.23, 4.3.2, 4.4.3 and 4.5.18.
+- Ubuntu results per version included 220 parser tests, 87 integration tests, 115 roundtrip tests, 14 VR tests and three tests each for Static Model and Dataref Animation Controller.
+- Independent Windows checks passed on the same seven versions, including 220 parser, 87 integration and 14 VR tests per version, complete F-14D imports, static RV-10 imports and selected re-export tests. The complete Linux roundtrip suite and simulator flight validation remain outside the Windows results.
+- Blender 5.x and versions older than 3.6 are outside the validated compatibility range.
 
 ## 0.16.0
 
-- OBJ e ACF oferecem **Static Model** ao desativar **Automatic Configuration**. A interface manual deixa de exibir os ajustes de pose, avaliação de keyframes e rig. As opções antigas continuam disponíveis para scripts.
-- O modo estático mantém malhas, UVs, normais e materiais. Omite animações, auxiliares de rodas, luzes e referências VR. Sem **Include Hidden Geometry**, também omite as superfícies de clique invisíveis. O ACF relata separadamente os OBJ sem malha solicitada.
-- O painel de datarefs usa um único título com o indicador Beta e encurta o nome em barras estreitas. Não altera a largura da barra lateral.
-- O README passa a ser o guia de uso. O histórico migrou para este arquivo e o TODO reúne as pendências.
-- Testes de importação estática, largura do cabeçalho e instalação. A amostra de VR usa quebras de linha explícitas para a comparação de texto no Windows.
+- Added Static Model for OBJ and ACF imports, preserving editable meshes, UVs, normals and materials while omitting animation rigs, wheel helpers, lights and VR references.
+- Simplified manual import options and adapted the Dataref Controller header to narrow sidebars.
+- Added static import and installation tests.
 
-## Novidades da 0.15.0
+## 0.15.0
 
-### Dataref Animation Controller (Beta)
+- Introduced the Dataref Animation Controller (Beta). Sliders preview imported animation curves by dataref path, and Reset to Timeline restores the current frame.
+- Matching dataref paths share controls. Preview does not write keyframes.
 
-Na viewport 3D, pressione **N** e abra **X-Plane**. Expanda os grupos pelo caminho do dataref. Por exemplo, em `sim/flightmodel2`, abra `controls` para acessar `wingsweep_ratio` quando disponível.
+## 0.14.3
 
-- Cada slider percorre a timeline daquele dataref, de 0% (quadro 0) a 100% (quadro 100 ou último quadro posterior). O percentual indica o avanço na animação, não o valor físico do dataref.
-- Os controles de rotação e translação com o mesmo caminho completo na cena respondem juntos, inclusive em objetos distintos. Índices diferentes permanecem independentes. Use cenas separadas para aeronaves com caminhos idênticos.
-- **Reset to Timeline** restaura a pose do quadro atual. Mover a timeline, salvar ou iniciar a amostragem de quadros na exportação também encerra a prévia. Ela não grava keyframes. Encerre a prévia antes de editar o rig.
-- Requer um rig animado do importador. Geometria estática, regras de visibilidade isoladas e lógica de plugins externos não geram sliders. A prévia reproduz as curvas importadas e não simula sistemas da aeronave.
+- Excluded wreckage models from ACF imports.
+- Kept unreferenced OBJ imports enabled by default. Weapons retain their OBJ origins.
+- Organized import options into collapsible sections with English labels.
+- Removed particle and decal packaging commands from the import menu.
 
-## Novidades da 0.14.3
+## 0.14.2
 
-- O ACF ignora os modelos marcados como Wreckage e informa a quantidade no relatório. O Prefill continua em aramado e participa da exportação.
-- **Include Unreferenced Objects** permanece ligado por padrão. Modelos como os armamentos do F-14 continuam na origem do próprio OBJ, sem montagem automática nos pilones.
-- Os painéis OBJ e ACF têm seções recolhíveis e controles em inglês. Desative **Automatic Configuration** para ajustar o rig ou a pose manualmente.
-- O menu de importação mostra apenas OBJ e ACF. Os comandos de empacotamento permanecem disponíveis por Python. Ao exportar para outra pasta, preserve os arquivos de partículas, texturas e decals nos caminhos referenciados.
+- Preserved custom-light RGBA, MAGNET orientation and GLOBAL_specular during re-export.
+- Improved ACF placement tests.
 
-## Novidades da 0.14.2
+## 0.14.1
 
-- Reexportação de RGBA de luzes personalizadas, orientação de MAGNET e preservação de GLOBAL_specular. Ajuste do teste de posicionamento ACF.
-- Detalhes em test/reports/VERIFY-0.14.2.md.
+- Preserved photometric cd suffixes, displayed Prefill as wireframe and added optional unreferenced OBJ imports.
 
-## Novidades da 0.14.1
+## 0.14.0
 
-- Preservação do sufixo fotométrico cd, Prefill em aramado e importação opcional de OBJ sem referência direta no ACF.
-- Detalhes em test/reports/VERIFY-0.14.1.md.
+- Implemented PBR normal-map decoding, including NORMAL_METALNESS and TEXTURE_MAP channels.
+- Added optional VR configuration imports for OBJ and ACF.
+- Automatically enabled export compatibility when a compatible XPlane2Blender installation is detected.
+- Added viewport colors for hidden geometry and camera collision meshes.
+- Skipped malformed short light parameters with explicit warnings.
+- Verified 215 parser tests, 87 integration tests and 114 roundtrip tests.
 
-## Novidades da 0.14.0
+## 0.13.0
 
-- **Decodificação PBR completa do mapa normal:** o `_NML` agora é lido como o X-Plane define — `TEXTURE_NORMAL` simples continua como na 0.13.0 (alpha × `GLOBAL_specular` → Specular); com `NORMAL_METALNESS`, R e G viram a normal (Z reconstruído = 1,0), B vira metalicidade e o alpha vira `1 − brilho` → Rugosidade (sem o link alpha → Specular nesse modo); `TEXTURE_MAP` ganha os mesmos canais a partir dos arquivos `normal` / `material_gloss` / `gloss`. Arquivo `_NML` de 24 bits sem alpha não engana a rugosidade: sem canal alpha, vale o `1 − shiny` uniforme. Só pré-visualização no Blender — a exportação não muda (verificado byte a byte: SF-50 `fuse.obj` e fixture sintético com metalicidade). Levantamento nos arquivos XP12: todos os 43 OBJs com `NORMAL_METALNESS` trazem `GLOBAL_specular 1.0`, então não há modulação do brilho para aplicar.
-- **Opção de importar o `_vrconfig.txt`:** caixinha "Importar configuração de VR (_vrconfig.txt)" nos dois diálogos de importação (`.acf` e OBJ único), ligada por padrão. Desligada, o vrconfig é pulado por completo — sem coleção irmã, sem propriedades `xplane_vrconfig_*`. No OBJ único, o arquivo é procurado na pasta do OBJ (depois nas pastas-pai); sem ele, a opção não tem efeito. Sem exportação de VR.
-- **Compatibilidade de exportação automática:** a caixinha "Export Compatibility with XPlane2Blender" saiu dos dois diálogos — o importador sempre aplica a compatibilidade quando o XPlane2Blender é detectado. Cada importação avisa no relatório: com o XPlane2Blender presente e o patch aplicado, um aviso INFO com a versão detectada e "export compatibility active"; sem ele, ou com o patch recusado, um aviso WARNING com o motivo real. Nada muda no comportamento quando o XPlane2Blender está presente (a compatibilidade já era o padrão ligado).
-- **Malhas invisíveis pintadas na viewport:** lotes `ATTR_draw_disable` ficam verdes com 50% de alpha e lotes `ATTR_solid_camera` vermelhos com 10% (a colisão de câmera vence quando um lote tem os dois), rugosidade 0,3 — igual ao cpuwolf. Só campos de viewport do material que o importador já cria: nenhum `xplane.*` é tocado, nenhuma textura é adicionada (o link da textura é cortado, o nó da imagem fica), nenhuma malha é escondida e nenhum material desenhado é pintado. A exportação é byte-idêntica (fixture sintético e `cockpit_1.obj` real do C172SP, nas duas versões do XPlane2Blender).
-- **`737_lights.obj` re-exporta:** a linha 385 (`airplane_generic_sp` com 5 parâmetros em vez de 6 — falta o INDEX) fazia o XPlane2Blender cancelar a exportação inteira. Agora a luz curta é pulada com aviso alto (arquivo + linha + motivo), sem inventar valor de parâmetro: 25 luzes param + 236 spill, exportação com sucesso.
-- **Desvio de 1,18 mm no `737_lights2.obj` investigado, sem mudança:** a causa é o arredondamento do próprio XPlane2Blender — as chaves de rotação são arredondadas para 5 casas decimais em radianos antes de virar graus — e o importador já escreve os ângulos exatos nas curvas. Numa pose extrema sintética (todos os datarefs em −20 ao mesmo tempo, o que nunca acontece no simulador), uma luz desvia 1,18 mm; o resto fica em ≤2 µm.
-- Testes: parser 215, integração no Blender 87/87 nas duas versões, vrconfig 13, mapa normal 7, pintura de invisíveis 4, roundtrip 114/114 + controle negativo nas duas versões, `.acf` Laminar 7/7 (2.571.063 triângulos, 6.274 malhas) — idênticos aos da 0.13.0 onde a contagem não cresceu.
+- Imported VR hotspots and manipulator overrides into separate collections.
+- Fixed stale XPlane2Blender keyframe cache between successive exports.
+- Read ACF center-of-gravity coordinates and prevented ACF placement offsets from being baked into exported OBJ files.
+- Connected normal-map alpha to material specular.
 
-## Novidades da 0.13.0
+## 0.12.2
 
-- **`_vrconfig.txt` lido na importação do `.acf`:** o arquivo de VR da aeronave (hotspots de teleporte e overrides de manipuladores) agora é lido em vez de listado como ignorado. Cada hotspot vira uma câmera (ponto dos olhos; STANDING soma 1,70 m de altura dos olhos, só pré-visualização) e uma caixa de arame do AABB, numa coleção irmã `<stem>_vrconfig.txt` fora de qualquer raiz de exportação — nada dela vai para um `.obj` exportado. O texto integral do arquivo, a origem usada (CG do `.acf`, ponto de autoria ou CG antigo via `REF_POINT_ACF`), os hotspots, os blocos de manipulador resolvidos e os não resolvidos ficam guardados nas propriedades `xplane_vrconfig_*` da coleção. Falha no vrconfig nunca aborta a importação do `.acf`. Sem write-back, sem UI de edição.
-- **Correção do cache do XPlane2Blender na segunda exportação (F1):** o patch em memória agora limpa o cache `_all_keyframe_infos` antes de cada exportação direta (API singular), então importar → exportar → importar → exportar numa mesma sessão mantém as animações na segunda exportação. O hook é opcional (se o cache ou a função não existirem, só ele é pulado) e não toca o caminho do operador de exportação, que já limpa o cache sozinho.
-- **Aviso de `LIGHT_PARAM` curto:** uma linha `LIGHT_PARAM` com menos parâmetros do que o `LIGHT_PARAM_DEF` exige (ex.: falta o INDEX) agora avisa alto na importação, com arquivo e linha — o XPlane2Blender cancela a exportação inteira por causa dela. A luz continua sendo importada.
-- **Centro de gravidade do `.acf`:** `parse_acf` agora lê `acf/_cgY`, `acf/_cgZ` e `acf/_cgX_lft`/`_cgX_rgt` (origem dos hotspots do vrconfig).
-- **Posicionamento do `.acf` nunca vaza para a exportação (F2):** o Fix B emitia o bloco estático da raiz para qualquer raiz movida — inclusive uma raiz movida só pelo posicionamento do `.acf` na importação, o que gravaria o offset do slot dentro do OBJ (e duplicaria o deslocamento ao re-anexar no mesmo slot). O patch agora subtrai o offset de posicionamento registrado na raiz antes de emitir o bloco: raiz só com o posicionamento não emite nada, e um movimento a mais feito pelo usuário exporta só o residual. Raiz movida à mão (GNS/horizonte) continua exportando a posição, como antes.
-- **Mapa normal (`_NML`) alimenta o especular:** o canal alpha do mapa normal — que no X-Plane é o mapa de especular — agora é ligado ao Specular do material (multiplicado pelo `GLOBAL_specular`), em vez de ser descartado. Só vale para `TEXTURE_NORMAL`; `TEXTURE_MAP` não muda. A exportação não muda (verificado byte a byte).
-- **Limitações conhecidas (terceiros):** perdas microscópicas de slivers (4 triângulos no `H145_cockpit`, 3 no `737_lg`), desvio de 1,18 mm numa luz do `737_lights2` numa pose extrema sintética e artefatos de arredondamento em chaves de comparação — documentados, sem mudança de comportamento.
+- Replaced exact exporter-version guards with structural hook checks. Verified XPlane2Blender 4.4.0 and 4.5.0.
 
-## Novidades da 0.12.2
+## 0.12.1
 
-O Fix B da 0.12.1 não funcionava no PC do usuário: o patch em memória recusava o XPlane2Blender 4.4.0 dele por causa da guarda de versão exata (`PATCH_XP2B_VERSION = (4, 5, 0)`), então o patch inteiro era ignorado e a posição movida na tela continuava sem ir para a exportação.
+- Fixed missing export texture fields in object and collection layers.
+- Preserved user-applied object-root translations and rotations in exported files.
+- Verified 211 parser tests, 82 integration tests and 114 roundtrip tests.
 
-- **Guarda estrutural no lugar da guarda de versão exata:** o patch agora só é aplicado se os pontos de hook existirem com a forma esperada (funções presentes, assinaturas compatíveis, verificadas em tempo de registro com `inspect.signature`) — a versão do XPlane2Blender é apenas informada, nunca um portão. As 7 funções que o patch toca são byte-idênticas entre o 4.4.0 e o 4.5.0, então os dois são cobertos; uma versão futura/desconhecida só aplica se a estrutura bater, senão avisa e não aplica nada (à prova de falha preservada: o comportamento original fica e o motivo aparece em `patch_state()`). Nada muda no comportamento do patch em si: mesmos hooks P1–P8, mesmo epsilon, mesma regra (raiz em zero = nada emitido; escala não-unitária nunca é patchada; P7/P8 só em raiz-objeto).
-- Testes: bateria completa nas DUAS versões do XPlane2Blender (4.4.0 e 4.5.0), incluindo a reprodução do caso do usuário (horizonte artificial movido, exportado com o patch ativo + XP2B 4.4.0) e regressão byte-idêntica com a raiz em zero nas duas versões. Detalhes em `test/reports/VERIFY-0.12.2.md`.
+## 0.12.0
 
-## Novidades da 0.12.1
+- Added secondary LODs, VLINE/LINES, landing-gear attributes, decal references and additional X-Plane 12 attributes.
+- Added separate normal, material gloss and gloss texture slots.
+- Extended scenery particle support and roundtrip coverage.
 
-Dois bugs reais corrigidos, ambos verificados com testes medidos (ver `test/reports/VERIFY-0.12.1.md`):
+## 0.11.0
 
-- **Campos de textura vazios na importação (Fix A):** os campos Default/Noite/Normal do painel do XPlane2Blender ficavam vazios depois de importar, obrigando a preencher à mão em cada objeto. Causas: a opção `export_compatibility` vinha desligada por padrão (o preenchimento nunca rodava), e mesmo ligada só a camada do objeto era escrita — o painel Scene lê a camada da coleção, que ficava vazia. Agora o preenchimento é padrão (dá para desligar explicitamente) e a camada é espelhada para a coleção do OBJ (sem virar segunda raiz de exportação), com aviso visível se algum campo ficar vazio. Testes: GNS (com e sem texturas no disco) e `.acf` do Stinson, objeto E coleção preenchidos.
-- **Posição movida na tela não ia para a exportação (Fix B):** mover a raiz no Blender não mudava nada no OBJ exportado, porque o XPlane2Blender descarta o transform da raiz por desenho. O add-on agora aplica um patch em memória (só para o XPlane2Blender 4.5.0, idempotente e à prova de falha) que emite um `ANIM_trans`/`ANIM_rotate` estático para a raiz-objeto movida, usando o mecanismo estático do próprio exportador — sem tocar na instalação do XPlane2Blender e sem mudar nada quando a raiz está em zero (exportação byte-idêntica). Raiz-coleção não precisa de patch e não recebe um: o exportador já expressa o deslocamento por lá (medido: as teclas do GNS já caem no lugar certo no Stinson). Testes: GNS movido (vértices e teclas nas coordenadas do Stinson), rotação na raiz, luzes, à prova de falha e importação sem XPlane2Blender.
-- Testes: parser 211, integração no Blender 82/82, roundtrip 114/114 em 57 arquivos + controle negativo, validação em 7 aeronaves Laminar (2.571.063 triângulos, 6.274 malhas) — todos idênticos aos da 0.12.0. Detalhes em `test/reports/VERIFY-0.12.1.md`.
+- Preserved material, collision, shadow, polygon offset, draped, shading and cockpit-region attributes.
+- Fixed unwanted light rotations and cockpit import with hidden geometry.
+- Added particle file packaging and performance improvements.
 
-## Novidades da 0.12.0
+## 0.10.0
 
-LODs secundários, linhas (`VLINE`/`LINES`), trem de pouso, `DECAL_LIB` e os itens do X-Plane 12 agora fazem roundtrip. Matriz de compatibilidade medida: compatibilidade 98,9% · versatilidade 91,3% · uso útil 96,7% · geral 95,6% — ver `test/reports/COMPATIBILITY-0.12.0.md`.
+- Preserved duplicate animation keys and detents, hidden cockpit manipulators, MAGNET and camera collision attributes.
+- Expanded particle support and compatibility testing.
 
-- **LODs secundários (`ATTR_LOD`):** até 4 LODs por arquivo importam com suas faixas (`near`/`far`) nas propriedades da camada e com vetor de LOD por malha/luz/Empty (`override_lods`, nunca todo-falso — o XPlane2Blender descarta o objeto quando o vetor é todo-falso). Luzes idênticas em LODs diferentes viram uma só luz com o vetor unido. O 5º LOD em diante avisa e é descartado (limite de 4 baldes do XPlane2Blender). 3 sintéticos no roundtrip (`lod_selective`, `lod_additive`, `lod_five`).
-- **Linhas (`VLINE`/`LINES`):** linhas viram malhas só de arestas (cor por vértice, peso 9000+) e re-exportam via um patch em memória do XPlane2Blender que vive dentro deste add-on (`xplane_patch_xp2b.py`, só para o XPlane2Blender 4.5.0, idempotente e com fallback seguro) — a instalação do XPlane2Blender do usuário nunca é tocada. Sem o patch, as linhas são importadas mas não re-exportam (teste de degradação `lines_patch_off`).
-- **`ATTR_landing_gear`:** cada trem vira um Empty `wheel` nativo do XPlane2Blender (tipo, índices gear/wheel, ângulos phi/theta/psi) e re-exporta o texto. Status Partial: o texto faz roundtrip, mas o significado dos índices `gear_index`/`wheel_index` no simulador ainda não foi confirmado com arquivo real do XP12 — falta um arquivo de teste do XP12.
-- **`DECAL_LIB`:** referenciado pelas propriedades da camada (`file_decal1`/`file_decal2`, só `.dcl`) e embalado byte a byte pelo novo operador `File > Import > Package X-Plane Decal Files (.dcl)`, igual ao de partículas. O conteúdo do `.dcl` nunca é lido. `DECAL_PARAMS*` inline é lido e avisado, não re-exportado.
-- **X-Plane 12:** `ATTR_hud_glass` (por malha), `RAIN_scale`/`RAIN_friction`, `THERMAL_texture`/`THERMAL_source`/`THERMAL_source2`, `WIPER_texture`/`WIPER_param`, `GLOBAL_luminance` (com o apelido com erro de digitação `GLOBAL_luminence`), `GLOBAL_tint`, `SLOPE_LIMIT`/`REQUIRE_WET`/`REQUIRE_DRY`, `smoke_*` (lido, avisado e descartado — inoperante desde o 12.1.0), `LOAD_CENTER` (nova linha na matriz) e `ATTR_cockpit_device` com parâmetros de verdade (antes só contados). `TEXTURE_MAP` agora tem 3 slots separados (normal / material_gloss / gloss); `TEXTURE_MAP` + `TEXTURE_NORMAL` juntos avisam e preferem o `TEXTURE_MAP`. Atenção: o XPlane2Blender recusa `material_gloss` + `gloss` juntos — nesse caso o importador mantém `material_gloss` e descarta `gloss` com aviso. `GLOBAL_tint` só re-exporta em camada de cenário instanciado (limite do XPlane2Blender) — o importador grava as propriedades e avisa.
-- **Partículas em cenário:** emissores em arquivos `ATTR_draped` re-exportam nativamente com a camada `scenery` (sintético `scenario_particles`).
-- Testes do parser: 211 testes (eram 179); testes de integração no Blender: 82 (eram 68); roundtrip: 57 arquivos (eram 40), todos PASS no modo manual e no modo automático, mais o controle negativo de partículas; roundtrip do `.acf` e montagem da cena: PASS. Validação em 7 aeronaves Laminar: G1000 26/26, C172 39/39, B738 33/33, B58 13/13, C90B 32/32, MD-80 33/33, B747 32/32, nenhuma falha, 2.571.063 triângulos e 6.274 malhas — idênticos aos da 0.11.0. Detalhes em `test/reports/VERIFY-0.12.0.md`.
+## 0.9.0
 
-## Novidades da 0.11.0
+- Expanded OBJ8 import and XPlane2Blender roundtrip support.
 
-Todos os atributos de material do OBJ8 agora fazem roundtrip, as luzes não ganham mais rotações estáticas do autocorrect do exportador, o cockpit do C172 comum importa inteiro sem precisar marcar "Include Hidden Geometry", e as partículas ganham um operador de embalagem. Matriz de compatibilidade medida: compatibilidade 86,7% · versatilidade 91,3% · uso útil 96,7% · geral 91,5% — ver `test/reports/COMPATIBILITY-0.11.0.md`.
+## 0.8.1
 
-- **Atributos de material agora importam e re-exportam:** `ATTR_hard`/`ATTR_hard_deck` (superfície + deck), `ATTR_poly_os` (com o reset `ATTR_poly_os 0`, que o XPlane2Blender não escreve sozinho), `ATTR_shadow`/`ATTR_no_shadow` (inclusive `GLOBAL_no_shadow`), `ATTR_draped` (que muda a camada para `scenery`), `ATTR_shade_flat`/`ATTR_shade_smooth` (como `use_smooth` por face), `ATTR_layer_group`, `COCKPIT_REGION` e `TILTED`. Lotes mistos viram malhas separadas (sufixos `_hard…`, `_os…`, `_noshadow`, `_draped`, `_solidcam`, `_region…`) no modo rig e no modo estático — antes, só o material dominante sobrevivia. 11 novos arquivos sintéticos em `test/synthetic/` no roundtrip.
-- **`ATTR_light_level_reset` verificado:** o reset já era lido; confirmado que o XPlane2Blender escreve a linha só na transição com→sem nível (63 ocorrências no conjunto, a maior lacuna da 0.10.0).
-- **`ATTR_cockpit_region` corrigido (off-by-one):** a 0.10.0 escrevia `str(region)` e a região 0 exportava como região 1; agora escreve `str(region+1)`.
-- **Luzes sem rotação estática do autocorrect:** luzes nomeadas miram na direção fixa do `lights.txt`; luzes sob portador com chaves miram no quadro 1 (não no repouso); luz sob rotação estática absorve a orientação em vez de ganhar um bloco `ANIM_rotate`. C172SP `lights.obj`: 1 `ANIM_begin` legítimo (leme), 0 rotações estáticas; MD-80 `lights.obj`: 0 rotações estáticas.
-- **Alpha das luzes custom/spill dobrado na cor:** `LIGHT_CUSTOM` token 3 é alpha (não energia) e `LIGHT_SPILL_CUSTOM` com alpha 0 vira cor preta com alpha 1 no re-export — visualmente exato para luzes aditivas. B747 `Cockpit_Lights.obj`: 24 spills, todos RGB (0,0,0), alpha 1.
-- **Cockpit do C172 comum importa inteiro sozinho:** 4 triângulos visíveis + 6.556 ocultos agora disparam a nova tentativa com geometria oculta (6.560 triângulos); antes, só com "Include Hidden Geometry" marcado.
-- **Embalagem de partículas:** novo operador `File > Import > Package X-Plane Particle Files (.pss/.png)` copia o `.pss` + `.png` originais para junto do `.obj` re-exportado, byte a byte (B738 e C90B verificados). O importador grava o caminho do `.pss` original na raiz do rig.
-- **Mais rápido:** C90B `cockpit2` 1,42 s → 1,14 s (−20%); B738 `.acf` 35,31 s → 33,96 s (−4%); B747 `.acf` sem mudança além do ruído (+2%). Nada muda na saída (verificado por digest + roundtrip).
-- Testes do parser: 179 testes (eram 147); testes de integração no Blender: 68 (eram 53); roundtrip: 40 arquivos (eram 23), todos PASS no modo manual e no modo automático, mais o controle negativo de partículas; roundtrip do `.acf` e montagem da cena: PASS. Validação em 7 aeronaves Laminar: G1000 26/26, C172 39/39, B738 33/33, B58 13/13, C90B 32/32, MD-80 33/33, B747 32/32, nenhuma falha, 2.571.063 triângulos (+20 no C172 comum, os triângulos da nova tentativa). Detalhes em `test/reports/VERIFY-0.11.0.md`.
+- Added NumPy acceleration and more granular import progress.
+- Validated six complete Laminar aircraft and ACF placement roundtrips.
 
-## Novidades da 0.10.0
+## 0.8.0
 
-Quatro erros reais de importação corrigidos (caça aos erros em 7 aeronaves Laminar), partículas importadas de verdade, e a primeira matriz de compatibilidade medida do projeto (compatibilidade 66,7% · versatilidade 91,3% · uso útil 93,3% · geral 83,8% — ver `test/reports/COMPATIBILITY-0.10.0.md`).
+- Expanded aircraft assembly and ACF import support.
 
-- **Chaves duplicadas (detents) não colapsam mais:** o X-Plane permite duas chaves com o mesmo valor de dataref e saídas diferentes (um degrau); o importador colapsava ("última chave vence") e o re-export perdia a chave do meio. Agora cada chave ganha seu próprio quadro na prévia. B747 `Cockpit_OH1.obj`: erro máximo de 4,31 mm → 1,49 µm, canais 374 → 375; `Cockpit_Pedestal1.obj`: 19,29 mm → 1,12 µm. Novo arquivo sintético `test/synthetic/detent.obj` no roundtrip.
-- **Manipuladores em triângulos ocultos não se perdem mais (92,5% estavam perdidos):** a Laminar põe os click-spots em triângulos `ATTR_draw_disable` (Baron 119/122, C172 150/152, C90B 273/276, MD80 396/396, B738 476/477, B747 738/740). Agora esses triângulos são importados como malhas no-draw (`xplane.draw = False`, sufixo `_nodraw`) com o manipulador aplicado — e o re-export escreve `ATTR_draw_disable` de volta, então nada vira geometria visível no simulador. Censo com XPlane2Blender nas 7 aeronaves: **2.327/2.327 manipuladores aplicados** (na 0.9.0 eram ~11). O relatório do `.acf` agora contabiliza manipuladores por arquivo, e o C90B `C90B_cockpit.obj` entrou no roundtrip (276 parsed → 278 no re-export; os 2 a mais são duplicatas por divisão de balde, inofensivas — ver notas no teste).
-- **MAGNET preservado:** as 14 linhas `MAGNET magnet xpad` dos 7 cockpits viram Empties nativos (`special_type = "magnet"`, XPlane2Blender escreve a linha de volta); fora de camada cockpit a linha vai como atributo personalizado verbatim na raiz. C90B: 2/2 no roundtrip, inclusive sob portadores com chaves.
-- **ATTR_solid_camera preservado:** estado de colisão de câmera por material (`mat.xplane.solid_camera`); válido por triângulo quando os lotes alinham com os baldes (Baron: 0 baldes mistos; sintético `test/synthetic/magnet.obj` roundtripa `{True: 1, False: 1}`).
-- **Avisos do parser no modo `.acf`:** as 18 advertências antes invisíveis (16× `ANIM_keyframe_loop` em bloco constante + 2× `ATTR_light_level` malformado) agora aparecem no relatório da aeronave.
-- **Partículas importadas de verdade:** `EMITTER` agora carrega direção (psi, the, phi) e índice; com `PARTICLE_SYSTEM` `.pss` válido o importador cria Empties nativos `emitter_particle` (com rotação e índice) e define o `particle_system_file` da camada — o XPlane2Blender escreve `PARTICLE_SYSTEM` + `EMITTER` de volta. B738: 13/13; C90B: 18/18 (posições ≤ 1e-3, orientações como matrizes); controle negativo sem `PARTICLE_SYSTEM` volta aos marcadores de referência + aviso, sem erro na exportação. **Embalagem:** o `.pss` + `.png` originais precisam ficar ao lado do `.obj` re-exportado — o importador avisa no relatório.
-- **Validação em 7 aeronaves Laminar (a 0.9.0 validava 6):** B747-400 entra — G1000 26/26, C172 39/39, B738 33/33, B58 13/13, C90B 32/32, MD-80 33/33, B747 32/32, nenhuma falha, nenhum arquivo ausente, nenhuma raiz deslocada, 2.571.043 triângulos.
-- Testes do parser: 147 testes (eram 136); testes de integração no Blender: 53 (eram 49); roundtrip: 23 arquivos (eram 16), todos PASS no modo manual e no modo automático, mais o controle negativo de partículas; roundtrip do `.acf` e montagem da cena: PASS. Detalhes em `test/reports/VERIFY-0.10.0.md`.
+## 0.7.0
 
-## Novidades da 0.9.0
+- Preserved ANIM_hide/show, animation loops, cockpit manipulators, lights and light levels.
+- Expanded roundtrip comparisons to include animation, geometry and OBJ attributes.
 
-Correção do problema dos Empties flutuando longe das malhas que controlam (relatado no SF-50 e em outras aeronaves) e das luzes sob blocos animados. A raiz do arquivo **fica no datum do OBJ** (ver abaixo — a tentativa de movê-la para o centroide foi revertida antes da entrega, porque deslocava a aeronave inteira na cena):
+## 0.6.0
 
-- **Controles de translação reposicionados sobre as malhas:** um Empty de translação (`ANIM_trans` com keyframes) cuja posição de repouso ficava longe da malha que ele controla agora é movido para o centro da bounding box dessa malha, com compensação exata dos filhos (as chaves de posição deslocam pelo mesmo delta local, então o movimento relativo não muda). SF-50 `gear.obj`: os 3 controles de deflexão do pneu estavam a 1,59 m / 4,31 m / 4,31 m das malhas — agora estão a 0,000000 m. Cessna 172SP (gear + cockpit_panel): 7 controles (pior 0,87 m) → 0. Boeing 737-800 (`.acf` inteiro): 24 controles (pior 10,91 m, slat 2) → 0. **Pivôs de rotação nunca são movidos** (o Laminar usa dobradiças virtuais distantes — mover uma mudaria o movimento): verificado que a distância de cada Empty de rotação ao centro da sua malha não mudou em nenhuma das 3 aeronaves auditadas (796 rotações no 737, variação 0,000000 m). Todos os canais de animação são preservados (737: 1110/1110).
-- **Raiz do arquivo fica no datum do OBJ (a âncora do arquivo):** o Empty raiz de cada arquivo (modo rig) fica em (0,0,0), o datum do OBJ — não no centroide das malhas. A 0.9.0 chegou a mover a raiz para o centroide (média das posições dos vértices), e a exportação continuava correta, mas na cena do Blender cada arquivo deslocava pelo seu próprio centroide (o pneu do trem do nariz do SF-50 ia parar 2,8 m longe; no modo `.acf` os motores do 737 deslocavam ±4,93 m e o trem principal −19,47 m — a aeronave se desmontava na viewport). Compensar os filhos não resolve: o exportador escreve vértices e ossos **relativos à raiz**, então compensar os filhos deslocaria a exportação pelo centroide. Dentro desta arquitetura de rig, a raiz no datum é o único lugar onde cena e exportação concordam — e as exportações voltaram a ser **idênticas byte a byte** às da 0.8.1 (o teste de roundtrip do `.acf` voltou a afirmar isso). Um novo teste de montagem da cena (`tests/test_scene_assembly.py`) trava as posições: o centro da malha do pneu do trem do nariz do SF-50 fica em (0,001, −0,664, −0,284) e a do C172 via `.acf` em (−0,002, 0,286, −0,958), como na 0.8.1, com tolerância de 1 mm.
-- **Colapso de wrappers estáticos (regra estreita):** Empties estáticos sem chaves, sem dataref e sem função (nem manipulador, luz ou visibilidade), com um único filho Empty, são removidos e o filho sobe um nível. Na prática nenhum Empty das aeronaves Laminar se enquadra — os 118 `keyed_trans` sem malha do 737 são canais de animação reais e ficam todos.
-- **Botão \"Clear X-Plane .acf Placement\" removido:** o operador standalone saiu do menu `File > Import` (ele só limpava o posicionamento, que já não afeta a exportação — clicar nele e não ver nada mudar era o comportamento esperado, mas confuso). O posicionamento continua como caixinha **Place objects by .acf offsets** no diálogo de importação do `.acf`, ligada por padrão. A limpeza continua disponível como função interna `_clear_acf_placement()` (para scripts e para os testes).
-- **Luzes sob blocos animados — corrigido o erro de ~6 m:** luzes e emissores agora são posicionados com a matriz de repouso **real** do Empty portador, não com a matriz dobrada (que era identidade para o portador). As luzes de cauda do Cessna (`lights.obj`, sob o bloco do leme com `ANIM_trans` + rotação + `ANIM_trans` inverso) caíam ~6 m atrás da cauda; agora ficam na posição efetiva em repouso e acompanham o leme em pose. O teste de roundtrip agora verifica a posição das luzes em pose (leme a −20/0/20, ≤1 mm) e compara a **posição efetiva** das luzes, não o número bruto no arquivo — o exportador escreve a luz em coordenadas do portador (o original escreve absoluta dentro de um bloco T1/R/T2 que se cancela), e comparar o número bruto escondia o bug.
-- **Avisos novos no relatório da importação:** `LIGHT_NAMED` cujo nome tem um `LIGHT_PARAM_DEF` no `lights.txt` do XPlane2Blender — com o `lights.txt` carregado (o Blender real) o XPlane2Blender **cancela a exportação inteira** por causa desse nome; o relatório avisa em voz alta e o teste de roundtrip agora carrega o `lights.txt` antes de exportar, para testar no mesmo estado da interface real. `LIGHT_SPILL_CUSTOM` com alpha diferente de 1 também avisa (limitação conhecida: o Blender só tem RGB, o re-export sempre escreve alpha 1). Poucos triângulos visíveis e muitos ocultos também avisam: o cockpit do Cessna 172SP comum (4 visíveis + 6.556 ocultos) agora diz no relatório para ativar **Include Hidden Geometry**, no modo de um OBJ e no modo `.acf`.
-- **Validação em 6 aeronaves Laminar:** mesmos números da 0.8.1 — G1000 26/26, C172 39/39, B738 33/33, B58 13/13, C90B 32/32, MD-80 33/33, nenhuma falha, nenhum arquivo ausente, contagem de triângulos idêntica à 0.8.1 (B738: 831.030), e agora nenhuma raiz deslocada na cena (`shifted_empty_roots=0` nas 6). Tempos próximos aos da 0.8.1 (B738: 13,55 s → 14,91 s, o rebase passa por todos os rigs).
-- Testes do parser: 136 testes (eram 133); testes de integração no Blender: 49 (eram 40), incluindo rebase, raiz no datum, luz/emissor sob portador com offset, avisos e a ausência do operador de limpeza; roundtrip: 16 arquivos, todos PASS no modo manual e no modo automático, com os novos testes de luz em pose; roundtrip do `.acf` e do ciclo posicionar/limpar: PASS (byte a byte novamente, ver acima); novo teste de montagem da cena (`tests/test_scene_assembly.py`): PASS — malhas nas coordenadas da aeronave, raízes no datum. Detalhes em `test/reports/VERIFY-0.9.0.md`.
+- Added native OBJ pose to rig imports, scaled animation controls to model size and improved rig validation and export fidelity.
+- Improved material preview memory usage and triangle-count checks.
 
-## Novidades da 0.8.0
+## 0.5.0
 
-- **Importar a aeronave inteira (.acf):** `File > Import > X-Plane Aircraft (.acf)` lê o `.acf` e importa todos os OBJs que ele lista, cada um na sua coleção (veja abaixo). Slots em ordem numérica; o mesmo arquivo em dois slots (o cockpit do Cessna 172SP está nos slots 0 e 39) é importado uma só vez, com os flags dos dois slots. Arquivos ausentes são avisados e pulados sem abortar a aeronave; a falha de um OBJ também não aborta os demais. Validado no Cessna 172SP real: 40 slots → 39 arquivos, 183.019 triângulos.
-- **Coleções por OBJ:** cada importação cria `<nome-do-arquivo>` / `<arquivo>.obj` (pai com o nome do arquivo, filho com o nome completo do OBJ); no `.acf`, o pai é o nome da aeronave e cada OBJ fica na sua coleção filha. A coleção do OBJ é a camada de exportação daquele OBJ. Wreckage (flag bit 9) vai para a coleção `Wreckage` e Prefill (bit 8) para `Prefill`, excluídas da view layer por padrão (não exportam até serem reabilitadas); cockpit (bits 11/12) ganha a etiqueta verde, wreckage laranja, prefill amarela. `_obj_hide_dataref` fica registrado na coleção do OBJ (`xplane_acf_hide_dataref`); o objeto é importado visível — o importador não inventa `ANIM_hide`.
-- **Identificação automática (ligada por padrão):** a primeira opção do diálogo, **Automatic identification**, detecta sozinha o modo rig (arquivo com animação por keyframes, regras de visibilidade, manipuladores, luzes ou light levels), a camada cockpit (conteúdo de cockpit, nome de arquivo cockpit/panel/instrument, ou bits 11/12 do slot `.acf`) e a pose (nativa no modo rig, estacionada no estático). Quando ligada, as opções decididas ficam ocultas (não cinzentas) e a decisão fica registrada na raiz (`xplane_auto_*`) e no relatório da importação. Desligada, valem as caixinhas manuais de sempre — o comportamento da 0.7.0 não muda. A linha de "descartado" da importação estática agora menciona também os light levels.
-- **Posicionamento pelo .acf (opcional, desligado por padrão):** **Place objects by .acf offsets** aplica o offset do slot (pés, eixos da aeronave) só ao Empty raiz de cada OBJ, marcado com `xplane_acf_prt_ref` e `xplane_acf_source` — e pode ser desfeito exatamente (`_clear_acf_placement`). *(Corrigido na 0.8.1: o aviso da 0.8.0 de "limpar antes de exportar ou as peças ficam duas vezes mais longe" estava errado — verificado que o XPlane2Blender 4.5.0 não incorpora o offset na exportação; o posicionamento passou a vir ligado por padrão.)* Offsets de rotação são aplicados mas não verificados (nenhuma aeronave de teste tem rotação diferente de zero). Os offsets do Cessna 172SP são todos zero; o teste usa um `.acf` sintético com offset estilo Lancair (y = −4,4 pés, z = +14,6 pés).
-- **O que o .acf não importa (de propósito):** luzes de simulação `_lite` *(até a 0.8.0; a 0.8.1 importa as `_lite` como luzes de referência — ver acima)*, grades `_part`, asas paramétricas `_wing`, trem `_gear`, hélices/motores `_prop`/`_engn`, cockpit `_cgpt`, portas `_door`, deslizantes `_slid`, `PANEL_3D`/`PANEL_2D` e `vrconfig` — listados no relatório. As luzes de simulação já estão nos OBJs (o `lights.obj` do Cessna já carrega as 19 definições).
-- Testes do parser: 117 testes (eram 92); testes de integração no Blender: 34 (eram 23), incluindo o Cessna 172SP inteiro via `.acf` e o roundtrip do `.acf`; roundtrip: 16 arquivos, todos PASS no modo manual e no modo automático (SF-50: 47/47 canais; C90B_cockpit2: 100 canais, 40 light levels). A exportação de um OBJ importado via `.acf` é idêntica, byte a byte, à exportação do mesmo OBJ importado sozinho (verificado em `cockpit_1.obj`, 4 canais).
+- Simplified rig import and integrated export configuration, materials and datarefs with XPlane2Blender.
 
-**Responsabilidade do usuário:** você é responsável pela aeronave que editar — inclusive aeronaves pagas (payware). O importador não verifica licenças nem impede a edição de nenhum arquivo; respeite os termos da aeronave que você estiver editando.
+## 0.3.1
 
-## Novidades da 0.8.1
+- Evaluated keyframed transforms at dataref zero to correct movable surface placement across aircraft.
+- Retained ground-pose handling for landing gear.
 
-Correções do importador de `.acf` da 0.8.0, a partir de testes reais do usuário (Cessna 172SP G1000 e Boeing 737-800):
+## 0.3.0
 
-- **Slot 0 do Cessna G1000 — não era um bug de caminho:** o `.acf` referencia `../Cessna_172SP_G1000_cockpit.obj` e a resolução de caminho da 0.8.0 já funcionava (via `objects/..`). O que falhava era outra coisa: **todos os 6.518 triângulos do cockpit G1000 estão em `ATTR_draw_disable`** — o arquivo importa 0 triângulos sem a opção de geometria oculta. A 0.8.1 **tenta de novo com a geometria oculta** quando um arquivo falha com 0 triângulos e tem triângulos ocultos: o cockpit G1000 agora importa inteiro (6.518 triângulos, 162 manipuladores) e o relatório diz isso explicitamente. A importação sozinha de um OBJ continua exigindo a opção marcada (o erro já dizia quantos triângulos ocultos existem). O `.acf` do Cessna G1000 agora importa 26 de 26 arquivos (era 25 de 27), 189.818 triângulos. Atenção: o cockpit do Cessna 172SP comum (`Cessna_172SP_cockpit.obj`, 4 triângulos visíveis + 6.556 ocultos) **não** dispara a nova tentativa — ele importa com 4 triângulos, e os 6.556 ocultos só vêm com **Include Hidden Geometry** marcado. A resolução de caminho também ganhou dois fallbacks (nome de arquivo puro e busca sem diferenciar maiúsculas/minúsculas — o `.acf` do MD-80 referencia `Wings.obj` e o arquivo no disco é `wings.obj`, o que quebra no Linux).
-- **Partículas (`particles.obj`) não são mais "falha":** o arquivo tem 0 triângulos e só `PARTICLE_SYSTEM` + `EMITTER`s. A 0.8.1 importa os emissores como **marcadores Empty** (esferas pequenas, com o nome do emissor e o `.pss` nas propriedades) — 13 no 737, 18 no King Air C90B — e o relatório diz "sem geometria, só marcadores". O efeito de partícula em si não é importado (não existe equivalente no Blender). A importação sozinha no modo estático continua falhando, mas o erro agora cita os emissores. O relatório do `.acf` também passou a mostrar o **motivo real** de cada falha, em vez de um "failed (1)" sem explicação.
-- **Luzes `_lite` do `.acf` agora importam:** as luzes de simulação definidas no `.acf` (8 no Cessna, 10 no Baron B58 e no MD-80, 1 no 737 e no King Air) viram objetos LIGHT do Blender na coleção **ACF Lights**, fora de qualquer coleção de OBJ. `landing`/`taxi` viram SPOT (abertura do `width`, direção do `the`/`psi`/`phi`), as demais POINT; posição em pés → metros, eixos convertidos. **Só referência no Blender, não exportam com nenhum OBJ:** o `.acf` não tem escritor no XPlane2Blender e as luzes não pertencem a nenhum OBJ — além de ficarem fora das coleções de exportação, o tipo xp2b delas é marcado `nonexporting` quando o XPlane2Blender está ativo. Não confunda com as 19 luzes `LIGHT_PARAM` do `lights.obj`, que já importavam desde a 0.7.0.
-- **Posicionamento pelo `.acf` agora é o padrão:** **Place objects by .acf offsets** vem ligado, então aeronaves com offsets diferentes de zero já nascem montadas. Nas 6 Laminar validadas os offsets são todos zero (os OBJs já são autorados em coordenadas da aeronave), então o layout delas não muda — mas o padrão correto é ligado, e o teste sintético com offset estilo Lancair confirma que ele funciona. **As linhas tracejadas são comportamento normal do Blender** (linhas de relação pai-filho): num rig, os Empties animados apontam para a raiz, que fica na origem da aeronave — é o centro da fuselagem, não um erro. Há um **novo operador** `File > Import > Clear X-Plane .acf Placement` (também `import_scene.xplane_acf_clear_placement`) que remove o posicionamento dos objetos selecionados (ou da cena inteira), com a matriz inversa exata.
-- **Correção do aviso da 0.8.0 ("double-offset trap"):** a 0.8.0 avisava para limpar o posicionamento antes de exportar, ou as peças ficariam duas vezes mais longe. **Verificado na 0.8.1 com o XPlane2Blender 4.5.0: isso não acontece** — a matriz de bake do exportador é relativa ao osso animado, então o offset do Empty raiz se cancela e a exportação é idêntica com ou sem posicionamento (testado em OBJ estático e em rig, byte a byte). O posicionamento é só visual; limpar antes de exportar é opcional e só restaura o layout na origem do OBJ.
-- **Performance e progresso:** o 737 (831.030 triângulos) importava em **16,90 s** e o Blender parecia travado. A 0.8.1 vetoriza com numpy (quando disponível; sem ele, o caminho Python de antes continua) a emissão de triângulos do parser e a soldagem de vértices da malha, e passa as normais como array em vez de lista de tuplas — **13,55 s no mesmo 737 (−20%)**, sem mudar nenhum resultado (verificado bit a bit nos buffers do parser e da malha). A barra de progresso agora avança dentro de cada arquivo grande, não só entre arquivos. Dois detalhes encontrados no caminho: um array numpy `float32` faz o Blender 4.1.1 **travar** em `normals_split_custom_set` (usa-se `float64`), e chamar essa função sem um `mesh.update()` antes também trava — a estrutura de dois `update()` foi mantida.
-- **Validação em 6 aeronaves Laminar:** Cessna 172SP G1000 (26/26, 8/8 `_lite`, 4 wreckage), Cessna 172SP (39/39, 8/8 `_lite`, 4 wreckage), Boeing 737-800 (33/33, 1/1 `_lite`, 1 prefill, 13 marcadores de emissor), Baron B58 (13/13, 10/10 `_lite`, 1 prefill), KingAir C90B (32/32, 1/1 `_lite`, 1 prefill, 18 marcadores de emissor) e MD-80 (33/33, 10/10 `_lite`, 6 wreckage, 1 prefill) — nenhuma falha, nenhum arquivo ausente. Detalhes em `test/reports/VERIFY-0.8.1.md`.
-- Testes do parser: 133 testes (eram 117); testes de integração no Blender: 40 (eram 34); roundtrip: 16 arquivos, todos PASS no modo manual e no modo automático; roundtrip do `.acf` e do ciclo posicionar/limpar: PASS (exportação idêntica byte a byte).
+- Corrected material transparency in Blender 4.1 and 4.2+.
+- Improved fuel-cap placement and landing-gear ground pose.
 
-## Novidades da 0.7.0
+## 0.2.0
 
-- **ANIM_hide/show:** regras de visibilidade (`ANIM_hide`/`ANIM_show`, inclusive o `ANIM_hide` sem dataref do `cockpit_panel.obj` do Cessna 172) viram Empties portadores no rig, com entradas de dataref `show`/`hide` sem curva de valor — o re-export pelo XPlane2Blender reproduz as linhas. O modo estático continua importando toda a geometria (visibilidade é coisa do rig).
-- **ANIM_keyframe_loop:** o valor de loop de cada dataref é preservado (blocos de trans/rotação e regras de show/hide) e exportado como `ANIM_keyframe_loop`.
-- **Manipuladores de cockpit:** `ATTR_manip_*` (todos os 23 tipos do XPlane2Blender) são importados nas malhas. Tipos simples copiam os parâmetros; tipos derivados (`drag_axis`, `drag_rotate` e variantes com detent) são re-derivados do rig pelo exportador; `ATTR_manip_device` e tipos desconhecidos são carregados verbatim (com `manip.enabled = False`) em vez de descartados. Arquivos com manipuladores exportam como camada `"cockpit"` (antes o tipo era sempre `"aircraft"`, e o exportador descartava os manipuladores em silêncio).
-- **Luzes e light level:** `LIGHT_PARAM`/`LIGHT_NAMED`/`LIGHT_CUSTOM`/`LIGHT_SPILL_CUSTOM` viram objetos LIGHT do Blender (com `data.xplane.*`), posicionados na pose de repouso e parentes sob o Empty do nó que as contém; arquivos só de luzes (0 triângulos, como o `lights.obj` do Cessna 172) importam no modo rig sem erro. `ATTR_light_level` é preservado por lote (um level por mesh no exportador) — o `C90B_cockpit2.obj` do King Air roundtripa com os 40 levels. Linhas `VLIGHT`/`LIGHTS` antigas também são preservadas (o exportador normaliza `LIGHTS 0 2` em duas linhas, uma por luz, sem mudar a tabela).
-- **Roundtrip mais rigoroso:** o teste de roundtrip agora compara também visibilidade, manipuladores, luzes e light levels, além de canais e geometria; a comparação de canais usa tolerância de 0,001 (o botão do CTL32 do King Air move exatamente 0,0015 m — na fronteira de arredondamento). Validado em 16 arquivos: SF-50 (gear/fuse/wing, 47/47 canais), Cessna 172SP (cockpit_panel, cockpit_1, cockpit_panel_G1000, gear, lights, instruments), Baron B58 (cabin, panelback), KingAir C90B (cockpit2, CTL32) e 3 OBJs sintéticos (manipuladores, VLIGHT, luzes custom).
-- Testes do parser: 92 testes (eram 64); testes de integração no Blender: 23 (eram 18).
-- **Limitações conhecidas:** o alpha de `LIGHT_SPILL_CUSTOM` não roundtripa (o modelo de luz do Blender é RGB; o exportador sempre escreve 1); uma luz sob um bloco de rotação com keyframes pode ganhar um `ANIM_rotate` estático do autocorrect do exportador (documentado em `test/reports/VERIFY-0.7.0.md`).
-
-## Novidades da 0.6.0
-
-- **Pose nativa no modo rig:** com **Import Animations as Rig** marcado, o frame 0 passa a ser a pose nativa do OBJ — todos os blocos com keyframes avaliados em dataref 0, sem a correção de pose de solo do trem de pouso. Um trem de pouso importa recolhido (como está no arquivo), e o movimento aparece ao percorrer a Timeline (frames 1–100). A importação estática continua com a pose estacionada de antes (trem baixado, portas abertas, amortecedor comprimido). O objeto do rig registra `xplane_pose = "anim-native"`.
-- **Empties visíveis:** os controles animados deixam de ter tamanho fixo de 0,07 m e passam a ser dimensionados pela diagonal da bounding box do objeto (0,15–0,50 m; raiz 0,30–0,80 m), para não sumirem em aeronaves de vários metros. Os tamanhos ficam em `xplane_animation_empty_size` e `xplane_animation_root_empty_size` na raiz.
-- **Roundtrip mais rigoroso:** `tests/test_roundtrip.py` agora verifica a contagem de triângulos (a reexportação tem que preservar os triângulos que o importador manteve) e os valores de saída das chaves de animação, não só os valores de dataref. Os 2 triângulos "perdidos" do `gear.obj` do SF-50 foram identificados: são slivers de área zero no arquivo original (VT 507/444/445 e 520/457/437, colineares no frame modelado), invisíveis na X-Plane e impossíveis de construir no Blender — descartá-los é correto. Detalhes em `test/reports/GEAR-SLIVERS-0.6.0.md`.
-- **Exportação mais fiel:** a camada de exportação prefere o conjunto completo de texturas do material dominante (antes podia misturar a base de um material com o normal map de outro); `ATTR_shadow_blend` agora exporta como `"shadow"` em vez de `"on"`; `ATTR_cockpit_region <n>` preserva o número da região (antes sempre `"0"`); a curva de dataref usa o índice real do dataref adicionado, não assume `datarefs[0]`.
-- **Validação do rig:** após importar o rig, o add-on verifica se cada Empty animado tem Action e se as chaves de transformação e de dataref estão nos mesmos frames, e registra avisos em `xplane_animation_warnings` na raiz (vazio quando está tudo consistente).
-- **Performance:** a cor de pré-visualização do material não carrega mais a imagem inteira na memória só para ler um pixel (`base_img.pixels[0:4]` removido; texturas 4K chegavam a ~268 MB transitórios).
-- **Pasta `test/`:** artefatos de verificação (revisões, saídas de roundtrip, prints e relatórios) agora ficam em `test/` dentro do projeto, documentados em `test/README.md` e ignorados pelo `.gitignore`, em vez de espalhados pelo AppData ou por pastas temporárias. O código dos testes continua em `tests/`.
-- Testes do parser: 64 testes (eram 60), incluindo pose nativa, sliver colinear, região de cockpit e shadow blend.
-
-## Novidades da 0.5.0
-
-O rig funciona com uma única opção. A importação incorpora transformações fixas às malhas e aos controles animados, preserva os pivôs do OBJ e seleciona os controles para mostrar as chaves na Timeline. Toda a hierarquia fica sob a raiz exportável, inclusive quando a própria fuselagem é a raiz.
-
-A integração opcional com XPlane2Blender 4.5.0 configura a raiz, a camada, as texturas e os datarefs. Veja o procedimento em **Animações**.
-
-## Novidades da 0.3.1
-
-- **Superfícies móveis (flaps, spoilers, ailerons, slats, profundores) no lugar certo em qualquer aeronave:** blocos com keyframes (`ANIM_rotate_begin`/`_key`/`_end` e `ANIM_trans_begin`/`_key`/`_end`) passam a ser avaliados no dataref `0` por padrão, seguindo a semântica do OBJ8: o exportador (XPlane2Blender) grava a malha no referencial do dataref zero e coloca a orientação de montagem e o pivô **dentro das chaves**.
-  - No **Gulfstream 650 (AKD)**, os spoilers, flaps e ailerons têm rotações de montagem de ~-26° presas em blocos cujas chaves variam só 0,01–0,03°; antes esses blocos "quase constantes" eram descartados e a superfície ficava torcida/deslocada, sobrando faixas soltas na asa. Agora as 49 curvas de `objects/wings.obj` são aplicadas (rotações + as duas translações dos flaps), e as superfícies ficam alinhadas ao perfil da asa.
-  - No **Boeing 777 v2 (FlightFactor)**, os slats têm chaves de retração de -90°/-156° e translações de posicionamento em datarefs de plugin (`1-sim/anim/slat*`); antes ficavam meio abertos e agora saem recolhidos (320 de 320 blocos aplicados).
-  - A antiga heurística de "colocação" (translação variável com todas as chaves a mais de 0,5 m do pivô) foi removida: todas as translações variáveis já são avaliadas em `0`, o que mantém as tampas de combustível do King Air 350 e os flaps/trem do 737-800 no lugar.
-  - A pose de solo do trem de pouso continua sendo a única exceção (avaliada em `1`/meio curso conforme o dataref, veja a 0.3.0).
-  - Regressão verificada: King Air 350 (asas, trem, naceles e portas), Cessna 172SP, Baron B58, F-4, 737-800 (asas e trem), Embraer E-Jets E195 (asas), 777 v2 e Gulfstream 650.
-  - O objeto importado agora registra `xplane_pose = "rest"` na pose padrão (antes `"modelled"`).
-- Entrega desta rodada: **somente o pacote legado do Blender 4.1**. A extensão 4.2+ continua compatível e é gerada/verificada pelo script de entrega, mas não faz parte da entrega solicitada.
-
-## Novidades da 0.3.0
-
-- **Render corrigido no Blender 4.1 (aspecto “transparente”/“de dentro para fora”):** o material padrão da X-Plane (alpha blend) não usa mais `blend_method = 'BLEND'` no EEVEE Legacy; passa a usar `HASHED` (com profundidade gravada), `CLIP` para `ATTR_no_blend` e `BLEND` apenas para `BLEND_GLASS`. No Blender 4.2+ o material padrão usa `surface_render_method = 'DITHERED'` e só o vidro usa `BLENDED`. No King Air 350 isso elimina as superfícies que mostravam as faces internas através do revestimento.
-- **Tampas de combustível e peças “armature” no lugar:** blocos `ANIM_trans_begin`/`_key`/`_end` variáveis cujas chaves carregam a posição-base da peça (todas as chaves a mais de 0,5 m do pivô, como as tampas `KA350/eanim/{r,l}wing/*FuelCap` do King Air) são avaliados no valor padrão `0` do dataref. Antes ficavam flutuando a ~9,8 m da asa. Pequenos deltas (trim, flexão, suspensão) continuam na pose modelada. O mesmo mecanismo reposiciona os flaps e o trem do Boeing 737-800 padrão.
-- **Pose de solo (aeronave estacionada) por padrão:** blocos com keyframes em datarefs de trem de pouso são avaliados na condição de solo:
-  - `sim/flightmodel2/gear/deploy_ratio[n]` = `1` (trem baixado); `tire_rotation_angle_deg[n]` = `0`; `tire_steer_actual_deg[n]` = `0`.
-  - Datarefs de plugin no formato `.../gear_<n>_dep` e `.../gear_<n>_door` (ou `deploy`/`deployed`/`doors`) = `1` (trem embaixo, portas abertas), como `KA350/3d_anim/gear_0_door`, `gear_1_dep`, `gear_2_dep`.
-  - Datarefs de deflexão `.../gear_<n>_def`/`deflect`/`compress`/`sag` = metade do curso das chaves (0,055 no King Air), deixando o trem apoiado no chão em vez de “esticado”.
-  - Outros datarefs (comandos de cabine, portas de bagagem, `door_open`, `KA350/ianim/...`) continuam ignorados na pose modelada.
-- As opções **Evaluate Keyframed Animations** e **Keyframe Dataref Value** continuam disponíveis: quando ligadas, substituem a pose de solo e avaliam **todos** os blocos com keyframes no valor escolhido.
-- O objeto importado registra `xplane_evaluated_keyframe_blocks` e `xplane_ground_keyframe_blocks` para diagnóstico, e o resumo no console informa quantos blocos foram aplicados estaticamente e quantos estão na pose de solo.
-
-### Novidades da 0.2.0 (mantidas)
-
-- **Pose de peças com keyframes corrigida:** blocos `ANIM_rotate_begin`/`_key`/`_end` e `ANIM_trans_begin`/`_key`/`_end` cujas chaves são todas iguais (invariantes) são aplicados como transformações estáticas (regra do ModelConverterX); blocos cujos valores variam com o dataref seguem a regra de solo/colocação acima ou ficam na pose modelada. Corrige as asas e portas do King Air 350 (AirfoilLabs) e as asas do F-4.
-- Transformações por keyframe são inseridas na posição do `ANIM_*_begin` na ordem dos comandos do arquivo (e não no `_end`), preservando a composição correta quando há outros `ANIM_trans`/`ANIM_rotate` depois do bloco.
-- Compatibilidade com formas curtas de comandos antigos (`ANIM_trans x y z` com 3 valores e `ANIM_rotate x y z ângulo` com 4 valores) e com `ANIM_trans`/`ANIM_rotate` calibrados por dois valores (`r1 r2`, avaliados em 0).
-
+- Corrected constant keyframed transforms and command ordering.
+- Supported abbreviated legacy animation commands.
