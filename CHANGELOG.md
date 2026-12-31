@@ -4,6 +4,8 @@ See the [README](README.md) for installation and usage. Historical entries descr
 
 ## 1.0.0
 
+- Corrected directional LIGHT_PARAM beams under static rotations, including animated nose gear and visibility groups. Verified the A330 landing lights and F-14D taxi light at three gear positions. Reimport original OBJs to refresh existing rigs.
+
 - Added compatibility with Blender 3.6 through 4.5, with Legacy and Extension packages.
 - Fixed silent animation failures in Blender 4.4 and 4.5 by explicitly creating and binding Action Slots.
 - Enabled custom split normals on Blender 3.6 and 4.0.

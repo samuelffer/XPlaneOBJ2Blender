@@ -40,6 +40,8 @@ except Exception as exc:  # noqa: BLE001 - lights.txt is optional here
     print("LIGHTS_TXT_NOT_LOADED", exc)
 from io_xplane2blender.xplane_types import xplane_file
 from xplane_obj_importer.blender_import import import_file
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from light_directions import effective_params
 # 0.14.0 (C1): frame-invariant channel comparison needs the parser's
 # matrix helpers (see channels()).
 from xplane_obj_importer.parser import (
@@ -479,6 +481,8 @@ def lights(model, *, fold_alpha=False):
             color = tuple(round(c, 3) for c in r.color) if r.color else None
             return (r.kind, "", pos, (), color)
         params = norm_params(r.params)
+        if r.kind == "param":
+            params = effective_params(model, r, r.params.split())
         if r.kind in ("spill_custom", "custom") and len(params) >= 4:
             # 0.11.0 (A10): the 4th token is ALPHA, folded into the RGB
             # on import (lights are additive — visually exact).  The

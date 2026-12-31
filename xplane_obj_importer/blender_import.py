@@ -2707,6 +2707,32 @@ def _light_param_direction(name, params, light_param_defs):
     return direction
 
 
+def _bake_light_direction(nodes, record, columns, params, direction):
+    """Express DX/DY/DZ in the same baked axes as the exported position.
+
+    XP2B emits parameter text literally. Static rotations are folded into
+    geometry and animation axes, including across visibility carriers.
+    Keyed rotations still run in the simulator and must only apply once.
+    """
+    index = record.node
+    rotated = direction
+    while index is not None and 0 <= index < len(nodes):
+        node = nodes[index]
+        if node.kind == "static" and node.static_matrix is not None:
+            matrix = node.static_matrix
+            rotated = tuple(
+                sum(matrix[row + j] * rotated[j] for j in range(3))
+                for row in (0, 4, 8)
+            )
+        index = node.parent
+    if math.dist(rotated, direction) < 1e-10:
+        return params, direction
+    tokens = params.split()
+    for axis, value in zip(("DX", "DY", "DZ"), rotated):
+        tokens[columns.index(axis)] = format(value, ".10g")
+    return " ".join(tokens), rotated
+
+
 def _named_light_direction(name):
     """Direction (X-Plane space) of a LIGHT_NAMED, from XP2B's own
     lights.txt parser (0.11.0, DESIGN-0.11 A13).
@@ -3088,6 +3114,9 @@ def _build_light_objects(parsed, node_objects, carrier_anc, node_xform,
                     "and no LIGHT_PARAM_DEF is known for it (fewer than "
                     "6 is suspicious — the common def is R G B INDEX "
                     "SIZE WIDTH)")
+            if aim_xp is not None:
+                export_params, aim_xp = _bake_light_direction(
+                    parsed.anim_nodes, record, columns, export_params, aim_xp)
             if (light_param_defs and record.name not in light_param_defs
                     and record.name not in warned_unknown):
                 warned_unknown.add(record.name)

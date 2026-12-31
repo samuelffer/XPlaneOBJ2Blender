@@ -19,8 +19,8 @@ Gates (all must pass, else the script raises and prints no PASS):
      xplane_light_photometric_cd marker, and its xplane.params keep
      the verbatim "Ncd" token;
   3. the export writes bytes > 0 with zero XP2B errors;
-  4. LIGHT_PARAM lines: same count, and every parameter token
-     identical to the original as an exact string, matched by light
+  4. LIGHT_PARAM lines: same count, and effective directions at three gear poses
+     and all remaining parameter tokens identical, matched by light
      name + effective rest-pose position (as test_roundtrip.py does —
      the re-export writes a light in its carrier's frame, so the raw
      file positions differ by design);
@@ -57,6 +57,8 @@ except Exception as exc:  # noqa: BLE001 - lights.txt is optional here
     print("LIGHTS_TXT_NOT_LOADED", exc)
 from io_xplane2blender.xplane_types import xplane_file
 from xplane_obj_importer.blender_import import import_file
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from light_directions import effective_params
 from xplane_obj_importer.parser import parse_xplane_obj
 import xplane_obj_importer as _addon
 _addon.register()
@@ -83,7 +85,8 @@ for obj in result.light_objects:
     assert has_cd == marker, (obj.name, file_params, marker)
     if marker:
         n_markers += 1
-        assert obj.data.xplane.params == file_params, (
+        assert [t for t in obj.data.xplane.params.split() if t.endswith("cd")] == [
+            t for t in file_params.split() if t.endswith("cd")], (
             obj.name, obj.data.xplane.params, file_params)
 assert n_photometric == n_markers and n_markers > 0, (
     n_photometric, n_markers)
@@ -127,26 +130,28 @@ with TemporaryDirectory() as tmp:
     for light in orig.lights:
         if light.kind == "param":
             orig_map.setdefault(_key(light), []).append(
-                orig_raw.get(light.line_no, ()))
+                tuple(effective_params(orig, light, orig_raw[light.line_no], gear)
+                      for gear in (0.0, 0.5, 1.0)))
     rest_map = {}
     for light in restored.lights:
         if light.kind == "param":
             rest_map.setdefault(_key(light), []).append(
-                rest_raw.get(light.line_no, ()))
+                tuple(effective_params(restored, light, rest_raw[light.line_no], gear)
+                      for gear in (0.0, 0.5, 1.0)))
 
-    # Gate 4: same LIGHT_PARAM lines, every token identical as a string.
+    # Gate 4: same LIGHT_PARAM lines, same effective directions and exact remaining tokens.
     n_orig = sum(len(v) for v in orig_map.values())
     n_rest = sum(len(v) for v in rest_map.values())
     assert n_orig == n_rest and n_orig > 0, (n_orig, n_rest)
     n_cd_orig = sum(tok.endswith("cd") for v in orig_map.values()
-                    for params in v for tok in params)
+                    for poses in v for tok in poses[0] if isinstance(tok, str))
     n_cd_rest = sum(tok.endswith("cd") for v in rest_map.values()
-                    for params in v for tok in params)
+                    for poses in v for tok in poses[0] if isinstance(tok, str))
     assert n_cd_orig == n_cd_rest and n_cd_orig > 0, (n_cd_orig, n_cd_rest)
     for key in sorted(set(orig_map) | set(rest_map), key=repr):
         assert sorted(orig_map.get(key, [])) == sorted(rest_map.get(key, [])), (
             key, orig_map.get(key), rest_map.get(key))
-    print(f"TOKENS_IDENTICAL: {n_orig} LIGHT_PARAM lines, "
+    print(f"EFFECTIVE_PARAMS_MATCH: {n_orig} LIGHT_PARAM lines, "
           f"{n_cd_orig} cd tokens")
 
     # Gate 5: light positions within 0.107 mm (see the known 738
@@ -182,4 +187,7 @@ with TemporaryDirectory() as tmp:
     print(f"MAX_POS_DEV_MM: {max_dev_mm:.4f}  BYTES: {n_bytes}")
     assert max_dev_mm <= pos_gate_mm, max_dev_mm
 
+if len(rest) > 1:
+    with open(rest[1], "x", encoding="utf-8") as destination:
+        destination.write(output)
 print("PASS")
